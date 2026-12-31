@@ -145,6 +145,27 @@ assert matched == .Sha256
 - `Xxh3` implements the default seed `0` / default 192-byte secret used by `ssri 9.2.0`
   (big-endian 128-bit digest); custom XXH3 seeds/secrets are out of scope for SRI.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `ssri` 9.2.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`2735303471719590427`), ABBA interleaving, and `5×` liveness gates. Full harness and all 290 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 282-ssri-integrity Benchmark Workload (W3C SRI Multi-Hash Parsing, Verification & Generation)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.887 ms/call | 1.135 ms/call | **Blood 1.28× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1872 KiB | 2488 KiB | -25% |
+| **Native ELF binary** (stripped release) | 274.1 KiB | 389.2 KiB | -30% |
+| **Release build time** (cold) | 3.8s | 5.6s | 1.5× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 1.259 ms/call | 2.265 ms/call | **Blood 1.80× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 120.7 KiB / **36.1 KiB** | 111.8 KiB / 42.0 KiB | -14% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 66.2 KiB / **24.6 KiB** | 88.1 KiB / 38.4 KiB | -36% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=66 executed=66 passed=66 failed=0 skipped=0 refused=0` (1.29s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.28× faster natively** (`0.887 ms` vs `1.135 ms`) and **Blood is 1.80× faster in WASM32** (-36% `Oz` gz), with `0 unsafe`, `caps: []`, -30% native ELF, and -25% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## Credits & License
 
 - Licensed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE)).
