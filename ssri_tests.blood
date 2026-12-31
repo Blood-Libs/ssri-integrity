@@ -1,0 +1,830 @@
+/// Comprehensive unit, upstream parity (`ssri 9.2.0`), W3C SRI specification,
+/// NIST FIPS 180-4, and Cyan4973 XXH3-128 verification suite for `ssri_integrity`.
+namespace ssri_integrity
+
+// ---------------------------------------------------------------------------
+// 1. Upstream `ssri 9.2.0` Ported Unit & Doc Tests (`algorithm`, `hash`, `integrity`, `opts`, `checker`)
+// ---------------------------------------------------------------------------
+
+test "upstream_algorithm_formatting" {
+    assert Algorithm.Sha1.as_str() == "sha1"
+    assert Algorithm.Sha256.as_str() == "sha256"
+    assert Algorithm.Sha384.as_str() == "sha384"
+    assert Algorithm.Sha512.as_str() == "sha512"
+    assert Algorithm.Xxh3.as_str() == "xxh3"
+}
+
+test "upstream_algorithm_ordering" {
+    assert Algorithm.Sha512 < Algorithm.Sha384
+    assert Algorithm.Sha384 < Algorithm.Sha256
+    assert Algorithm.Sha256 < Algorithm.Sha1
+    assert Algorithm.Sha1 < Algorithm.Xxh3
+
+    assert Algorithm.Sha512.rank() == 0u8
+    assert Algorithm.Sha384.rank() == 1u8
+    assert Algorithm.Sha256.rank() == 2u8
+    assert Algorithm.Sha1.rank() == 3u8
+    assert Algorithm.Xxh3.rank() == 4u8
+}
+
+test "upstream_algorithm_parsing_valid_and_invalid" {
+    assert Algorithm.parse("sha512")? == .Sha512
+    assert Algorithm.parse("sha384")? == .Sha384
+    assert Algorithm.parse("sha256")? == .Sha256
+    assert Algorithm.parse("sha1")? == .Sha1
+    assert Algorithm.parse("xxh3")? == .Xxh3
+
+    assert (try Algorithm.parse("SHA256")).is_err()
+    assert (try Algorithm.parse("sha7")).is_err()
+    assert (try Algorithm.parse("md5")).is_err()
+    assert (try Algorithm.parse("sha256 ")).is_err()
+    assert (try Algorithm.parse("")).is_err()
+    assert (try Algorithm.parse("blake3")).is_err()
+}
+
+test "algorithm_metadata_lengths_and_w3c_flags" {
+    assert Algorithm.Sha512.digest_len() == 64u64 && Algorithm.Sha512.base64_len() == 88u64 && Algorithm.Sha512.hex_len() == 128u64
+    assert Algorithm.Sha384.digest_len() == 48u64 && Algorithm.Sha384.base64_len() == 64u64 && Algorithm.Sha384.hex_len() == 96u64
+    assert Algorithm.Sha256.digest_len() == 32u64 && Algorithm.Sha256.base64_len() == 44u64 && Algorithm.Sha256.hex_len() == 64u64
+    assert Algorithm.Sha1.digest_len() == 20u64 && Algorithm.Sha1.base64_len() == 28u64 && Algorithm.Sha1.hex_len() == 40u64
+    assert Algorithm.Xxh3.digest_len() == 16u64 && Algorithm.Xxh3.base64_len() == 24u64 && Algorithm.Xxh3.hex_len() == 32u64
+
+    assert Algorithm.Sha512.is_w3c_standard()
+    assert Algorithm.Sha384.is_w3c_standard()
+    assert Algorithm.Sha256.is_w3c_standard()
+    assert !Algorithm.Sha1.is_w3c_standard()
+    assert !Algorithm.Xxh3.is_w3c_standard()
+}
+
+test "upstream_hash_stringify" {
+    let h: Hash = Hash.new(.Sha256, "deadbeef==")
+    assert h.to_string() == "sha256-deadbeef=="
+}
+
+test "upstream_hash_parsing_with_whitespace" {
+    let h: Hash = Hash.parse(" sha256-deadbeef== \n")?
+    assert h == Hash.new(.Sha256, "deadbeef==")
+}
+
+test "upstream_hash_bad_algorithm_and_syntax" {
+    assert (try Hash.parse("sha7-deadbeef==")).is_err()
+    assert (try Hash.parse("sha256")).is_err()
+    assert (try Hash.parse("")).is_err()
+    assert (try Hash.parse("   ")).is_err()
+    assert (try Hash.parse("-deadbeef")).is_err()
+
+    // Exact `ssri 9.2.0` `split('-')` parity: empty digest after '-' and truncation at second '-'
+    let empty_d: Hash = Hash.parse("sha256-")?
+    assert empty_d == Hash.new(.Sha256, "")
+    let multi_dash: Hash = Hash.parse("sha256-abc-def")?
+    assert multi_dash == Hash.new(.Sha256, "abc")
+}
+
+test "upstream_hash_ordering" {
+    let sri: Integrity = Integrity.parse("sha1-foo== sha256-foo== sha384-foo== sha512-foo== xxh3-foo==")?
+    assert sri.hashes.len() == 5u64
+    assert sri.hashes[0u64] == Hash.new(.Sha512, "foo==")
+    assert sri.hashes[1u64] == Hash.new(.Sha384, "foo==")
+    assert sri.hashes[2u64] == Hash.new(.Sha256, "foo==")
+    assert sri.hashes[3u64] == Hash.new(.Sha1, "foo==")
+    assert sri.hashes[4u64] == Hash.new(.Xxh3, "foo==")
+    assert Hash.cmp(sri.hashes[0u64], sri.hashes[1u64]) == Ordering.Less
+    assert Hash.cmp(Hash.new(.Sha256, "aaa"), Hash.new(.Sha256, "zzz")) == Ordering.Equal
+}
+
+test "upstream_integrity_parse_and_roundtrip" {
+    let sri1: Integrity = Integrity.parse("sha1-deadbeef=")?
+    assert sri1.hashes.len() == 1u64
+    assert sri1.hashes[0u64] == Hash.new(.Sha1, "deadbeef=")
+
+    let src: str = "sha256-uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek="
+    let parsed: Integrity = Integrity.parse(src)?
+    assert parsed.to_string() == src
+
+    let sri_dead: Integrity = Integrity.parse("sha256-deadbeef")?
+    assert sri_dead.to_string() == "sha256-deadbeef"
+}
+
+test "upstream_integrity_from_data_default_sha256" {
+    let sri_hello: Integrity = Integrity.from_data("hello")
+    assert sri_hello.to_string() == "sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ="
+    assert sri_hello.check("hello")? == .Sha256
+
+    let sri_hw: Integrity = Integrity.from_data("hello world")
+    assert sri_hw.to_string() == "sha256-uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek="
+    assert sri_hw.check("hello world")? == .Sha256
+    assert (try sri_hw.check("goodbye world")).is_err()
+}
+
+test "upstream_integrity_pick_algorithm" {
+    let sri: Integrity = Integrity.parse("sha1-deadbeef sha256-badc0ffee")?
+    assert sri.pick_algorithm() == .Some(.Sha256)
+
+    let sri_all: Integrity = Integrity.parse("xxh3-aaa sha1-bbb sha256-ccc sha384-ddd sha512-eee")?
+    assert sri_all.pick_algorithm() == .Some(.Sha512)
+
+    let empty: Integrity = Integrity.parse("")?
+    assert empty.is_empty()
+    assert empty.pick_algorithm() == .None
+}
+
+test "upstream_integrity_from_hex_and_to_hex" {
+    let expected: Integrity = Integrity.from_data("hello world")
+    let hex_hw: str = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+    assert Integrity.from_hex(hex_hw, .Sha256)? == expected
+
+    // Uppercase hex must also decode identically
+    let hex_upper: str = "B94D27B9934D3E08A52E52D7DA7DABFAC484EFE37A5380EE9088F7ACE2EFCDE9"
+    assert Integrity.from_hex(hex_upper, .Sha256)? == expected
+
+    let (alg, got_hex) = expected.to_hex()?
+    assert alg == .Sha256
+    assert got_hex == hex_hw
+
+    let hello_sri: Integrity = Integrity.from_data("hello")
+    let (alg2, got_hex2) = hello_sri.to_hex()?
+    assert alg2 == .Sha256
+    assert got_hex2 == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    assert Integrity.from_hex(got_hex2, .Sha256)? == hello_sri
+}
+
+test "integrity_from_hex_and_to_hex_error_paths" {
+    assert (try Integrity.from_hex("abc", .Sha256)).is_err()
+    assert (try Integrity.from_hex("zzzz", .Sha256)).is_err()
+    assert (try Integrity.from_hex("0g", .Sha1)).is_err()
+
+    let empty: Integrity = Integrity.empty()
+    assert (try empty.to_hex()).is_err()
+
+    let bad_b64: Integrity = Integrity.parse("sha256-not!valid!b64")?
+    assert (try bad_b64.to_hex()).is_err()
+}
+
+test "upstream_integrity_concat_and_merge" {
+    let sri1: Integrity = Integrity.parse("sha256-deadbeef")?
+    let sri2: Integrity = Integrity.parse("sha256-badc0ffee")?
+    let sri3: Integrity = sri1.concat(sri2)
+    assert sri3.to_string() == "sha256-deadbeef sha256-badc0ffee"
+    assert sri1.merge(sri2) == sri3
+
+    // Sorting + consecutive deduplication
+    let a: Integrity = Integrity.parse("sha1-aaa sha256-bbb")?
+    let b: Integrity = Integrity.parse("sha512-ccc sha256-bbb sha1-ddd")?
+    let joined: Integrity = a.concat(b)
+    assert joined.to_string() == "sha512-ccc sha256-bbb sha1-aaa sha1-ddd"
+}
+
+test "upstream_integrity_matches_asymmetry" {
+    let sri1: Integrity = IntegrityOpts.new()
+        .algorithm(.Sha512)
+        .algorithm(.Sha256)
+        .chain("hello world")
+        .result()
+    let sri2: Integrity = Integrity.from_data("hello world")
+    let sri3: Integrity = Integrity.from_data("goodbye world")
+
+    assert sri1.matches(sri2) == .Some(.Sha256)
+    assert sri1.matches(sri3) == .None
+    assert sri2.matches(sri1) == .None
+
+    let multi: Integrity = Integrity.from_data("hello").concat(Integrity.from_data("world"))
+    assert Integrity.from_data("hello").matches(multi) == .Some(.Sha256)
+    assert Integrity.from_data("world").matches(multi) == .Some(.Sha256)
+    assert Integrity.from_data("other").matches(multi) == .None
+    assert Integrity.empty().matches(multi) == .None
+    assert multi.matches(Integrity.empty()) == .None
+}
+
+test "upstream_opts_basic_and_streaming" {
+    let result: Integrity = IntegrityOpts.new()
+        .algorithm(.Sha1)
+        .algorithm(.Sha256)
+        .chain("hello world")
+        .result()
+    assert result.to_string() == "sha256-uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek= sha1-Kq5sNclPz7QV2+lfQIuc6R7oRu0="
+
+    let opts: IntegrityOpts = IntegrityOpts.new()
+        .algorithm(.Sha1)
+        .algorithm(.Sha256)
+    opts.input("hello ")
+    opts.input("world")
+    assert opts.result().to_string() == "sha256-uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek= sha1-Kq5sNclPz7QV2+lfQIuc6R7oRu0="
+}
+
+test "upstream_checker_basic_and_multi_hash" {
+    let sri: Integrity = Integrity.from_data("hello world")
+    let alg: Algorithm = IntegrityChecker.new(sri).chain("hello world").result()?
+    assert alg == .Sha256
+
+    let multi: Integrity = Integrity.parse("sha256-deadbeef")?.concat(Integrity.from_data("hello world"))
+    let alg2: Algorithm = IntegrityChecker.new(multi).chain("hello ").chain("world").result()?
+    assert alg2 == .Sha256
+}
+
+// ---------------------------------------------------------------------------
+// 2. W3C SRI Specification Rules & Options (`?ct=...`, §3.3.5 Strongest-Only)
+// ---------------------------------------------------------------------------
+
+test "w3c_sri_spec_vectors_alert_hello_world" {
+    let payload: [u8] = "alert('Hello, world.');"
+    let sri: Integrity = IntegrityOpts.new()
+        .algorithm(.Sha256)
+        .algorithm(.Sha384)
+        .algorithm(.Sha512)
+        .chain(payload)
+        .result()
+    assert sri.hashes.len() == 3u64
+    assert sri.hashes[0u64] == Hash.new(.Sha512, "Q2bFTOhEALkN8hOms2FKTDLy7eugP2zFZ1T8LCvX42Fp3WoNr3bjZSAHeOsHrbV1Fu9/A0EzCinRE7Af1ofPrw==")
+    assert sri.hashes[1u64] == Hash.new(.Sha384, "H8BRh8j48O9oYatfu5AZzq6A9RINhZO5H16dQZngK7T62em8MUt1FLm52t+eX6xO")
+    assert sri.hashes[2u64] == Hash.new(.Sha256, "qznLcsROx4GACP2dm0UCKCzCG+HiZ1guq6ZZDob/Tng=")
+
+    assert sri.check(payload)? == .Sha512
+    assert check_bytes(sri.to_string(), payload)? == .Sha512
+}
+
+test "w3c_sri_strongest_algorithm_only_rule" {
+    // W3C SRI §3.3.5: If sha512 is present and does NOT match, a valid weaker sha256 MUST NOT pass!
+    let bad_strong_good_weak: str =
+        "sha256-uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek= sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    let sri: Integrity = Integrity.parse(bad_strong_good_weak)?
+    assert sri.pick_algorithm() == .Some(.Sha512)
+    assert (try sri.check("hello world")).is_err()
+    assert (try check_bytes(bad_strong_good_weak, "hello world")).is_err()
+    assert (try IntegrityChecker.new(sri).chain("hello world").result()).is_err()
+
+    // Conversely, if sha512 matches, a bogus sha256 MUST be ignored and pass with Sha512!
+    let good_strong_bad_weak: str =
+        "sha256-deadbeef sha512-MJ7MSJwS1utMxA9QyQLytNDtd+5RGnx6m808qG1M2G+YndNbxf9JlnDaNCVbRbDP2DDoH2Bdz33FVC6TrpzXbw=="
+    assert Integrity.parse(good_strong_bad_weak)?.check("hello world")? == .Sha512
+    assert check_bytes(good_strong_bad_weak, "hello world")? == .Sha512
+}
+
+test "w3c_sri_options_parsing_and_lenient_mode" {
+    let raw: str = "sha384-H8BRh8j48O9oYatfu5AZzq6A9RINhZO5H16dQZngK7T62em8MUt1FLm52t+eX6xO?ct=application/javascript"
+    let hv: HashView = parse_hash_view(raw)?
+    assert hv.algorithm == .Sha384
+    assert hv.has_options()
+    assert std.bytes.eq(hv.base64_slice(raw), "H8BRh8j48O9oYatfu5AZzq6A9RINhZO5H16dQZngK7T62em8MUt1FLm52t+eX6xO")
+    assert std.bytes.eq(hv.options_slice(raw), "ct=application/javascript")
+    assert hv.is_valid_digest(raw)
+
+    let h: Hash = Hash.parse(raw)?
+    assert h.base64_digest() == "H8BRh8j48O9oYatfu5AZzq6A9RINhZO5H16dQZngK7T62em8MUt1FLm52t+eX6xO"
+    assert h.options() == .Some("ct=application/javascript")
+    assert h.to_string() == raw
+
+    // Base64-only hex decode works even with ?ct=... option present
+    let hex_buf: [u8; 128] = [0u8; 128]
+    let hn: u64 = hv.base64_to_hex_into(raw, mut hex_buf)?
+    assert hn == 96u64
+    assert std.bytes.eq(
+        hex_buf[0u64..hn],
+        "1fc05187c8f8f0ef6861ab5fbb9019ceae80f5120d8593b91f5e9d4199e02bb4fad9e9bc314b7514b9b9dadf9e5fac4e",
+    )
+
+    // W3C lenient mode ignores unknown algorithms (sha999, md5) and strips ?ct=... during verify
+    let mixed_w3c: str =
+        "md5-deadbeef sha999-abc sha384-H8BRh8j48O9oYatfu5AZzq6A9RINhZO5H16dQZngK7T62em8MUt1FLm52t+eX6xO?ct=application/javascript"
+    assert (try Integrity.parse(mixed_w3c)).is_err()
+    let parsed_w3c: Integrity = Integrity.parse_w3c(mixed_w3c)
+    assert parsed_w3c.len() == 1u64
+    assert parsed_w3c.pick_algorithm() == .Some(.Sha384)
+    assert check_bytes_w3c(mixed_w3c, "alert('Hello, world.');")? == .Sha384
+    assert (try check_bytes_w3c(mixed_w3c, "alert('tampered');")).is_err()
+}
+
+test "whitespace_splitting_ascii_and_unicode" {
+    let raw: str = " \t\r\n sha1-aaa \u{00A0} sha512-bbb \u{3000} sha256-ccc \t "
+    let sri: Integrity = Integrity.parse(raw)?
+    assert sri.to_string() == "sha512-bbb sha256-ccc sha1-aaa"
+
+    let canon: [u8; 64] = [0u8; 64]
+    let n: u64 = canonicalize_into(raw, mut canon)?
+    assert std.bytes.eq(canon[0u64..n], "sha512-bbb sha256-ccc sha1-aaa")
+}
+
+// ---------------------------------------------------------------------------
+// 3. NIST FIPS 180-4 Vectors (SHA-1, SHA-256, SHA-384, SHA-512)
+// ---------------------------------------------------------------------------
+
+test "nist_fips_180_4_empty_string_all_sha" {
+    let sri: Integrity = IntegrityOpts.new()
+        .algorithm(.Sha1)
+        .algorithm(.Sha256)
+        .algorithm(.Sha384)
+        .algorithm(.Sha512)
+        .chain([])
+        .result()
+    assert sri.hashes[0u64] == Hash.new(.Sha512, "z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg==")
+    assert sri.hashes[1u64] == Hash.new(.Sha384, "OLBgp1GsljhM2TJ+sbHjaiH9txEUvgdDTAzHv2P24donTt6/529l+9Ua0vFImLlb")
+    assert sri.hashes[2u64] == Hash.new(.Sha256, "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=")
+    assert sri.hashes[3u64] == Hash.new(.Sha1, "2jmj7l5rSw0yVb/vlWAYkK/YBwk=")
+}
+
+test "nist_fips_180_4_abc_all_sha" {
+    let sri: Integrity = IntegrityOpts.new()
+        .algorithm(.Sha1)
+        .algorithm(.Sha256)
+        .algorithm(.Sha384)
+        .algorithm(.Sha512)
+        .chain("abc")
+        .result()
+    assert sri.hashes[0u64] == Hash.new(.Sha512, "3a81oZNherrMQXNJriBBMRLm+k6JqX6iCp7u5ktV05ohkpkqJ0/BqDa6PCOj/uu9RU1EI2Q86A4qmslPpUyknw==")
+    assert sri.hashes[1u64] == Hash.new(.Sha384, "ywB1P0WjXou1oD1pmsZQBycsMqsO3tFjGotgWkP/W+2AhgcroefMI1i67KE0yCWn")
+    assert sri.hashes[2u64] == Hash.new(.Sha256, "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=")
+    assert sri.hashes[3u64] == Hash.new(.Sha1, "qZk+NkcGgWq6PiVxeFDCbJzQ2J0=")
+}
+
+test "nist_fips_180_4_448bit_message_all_sha" {
+    let msg: [u8] = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    let sri: Integrity = IntegrityOpts.new()
+        .algorithm(.Sha1)
+        .algorithm(.Sha256)
+        .algorithm(.Sha384)
+        .algorithm(.Sha512)
+        .chain(msg)
+        .result()
+    assert sri.hashes[0u64] == Hash.new(.Sha512, "IEqPxt2oLwoM7XvrjgikFlfBbvRosiioJ5vjMacDwzWW/RXBOxsH+aodO+pXeJygMa2Fx6cd1wNU7GMSOMo0RQ==")
+    assert sri.hashes[1u64] == Hash.new(.Sha384, "M5H93fyNxzk3B6ZbG0cJOXz4sdFirwWr/o9FDeXza8awRVqFILxOb1/pWx/jyEUr")
+    assert sri.hashes[2u64] == Hash.new(.Sha256, "JI1qYdIGOLjlwCaTDD5gOaM85Flk/yFn9uzt1BnbBsE=")
+    assert sri.hashes[3u64] == Hash.new(.Sha1, "hJg+RBw70m66rkqh+VEp5eVGcPE=")
+}
+
+// ---------------------------------------------------------------------------
+// 4. Official Cyan4973 XXH3-128 Sanity Vectors (All Length Regimes + Streaming)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fill_xxhash_sanity_buf(mut buf: [u8]) {
+    let byte_gen: u64 = 2654435761u64
+    let prime64: u64 = 11400714785074694797u64
+    let i: u64 = 0u64
+    let n: u64 = buf.len()
+    while i < n {
+        buf[i] = (byte_gen >> 56u64).to_u8()
+        byte_gen = byte_gen * prime64
+        i += 1u64
+    }
+}
+
+priv fn assert_xxh3_vector(buf: [u8], len: u64, exp_lo: u64, exp_hi: u64) {
+    let slice: [u8] = buf[0u64..len]
+    // One-shot
+    let (lo, hi) = xxh3_128(slice)
+    assert lo == exp_lo && hi == exp_hi
+
+    // Streaming whole slice
+    let st1: Xxh3State = Xxh3State.new()
+    st1.update(slice)
+    let (slo1, shi1) = st1.digest_128()
+    assert slo1 == exp_lo && shi1 == exp_hi
+
+    // Streaming in irregular chunk sizes (13, 64, 129, 300, 1)
+    let st2: Xxh3State = Xxh3State.new()
+    let pos: u64 = 0u64
+    let step_idx: u64 = 0u64
+    let steps: [u64; 5] = [13u64, 64u64, 129u64, 300u64, 1u64]
+    while pos < len {
+        let step: u64 = steps[step_idx % 5u64]
+        let next_pos: u64 = if pos + step > len { len } else { pos + step }
+        st2.update(slice[pos..next_pos])
+        pos = next_pos
+        step_idx += 1u64
+    }
+    let (slo2, shi2) = st2.digest_128()
+    assert slo2 == exp_lo && shi2 == exp_hi
+}
+
+test "cyan4973_xxh3_128_short_and_mid_vectors" {
+    let buf: [u8; 256] = [0u8; 256]
+    fill_xxhash_sanity_buf(mut buf)
+    // Official Cyan4973 XSUM_XXH128_testdata (seed = 0)
+    assert_xxh3_vector(buf, 0u64, 0x6001C324468D497Fu64, 0x99AA06D3014798D8u64)
+    assert_xxh3_vector(buf, 1u64, 0xC44BDFF4074EECDBu64, 0xA6CD5E9392000F6Au64)
+    assert_xxh3_vector(buf, 6u64, 0x3E7039BDDA43CFC6u64, 0x082AFE0B8162D12Au64)
+    assert_xxh3_vector(buf, 12u64, 0x061A192713F69AD9u64, 0x6E3EFD8FC7802B18u64)
+    assert_xxh3_vector(buf, 24u64, 0x1E7044D28B1B901Du64, 0x0CE966E4678D3761u64)
+    assert_xxh3_vector(buf, 48u64, 0xF942219AED80F67Bu64, 0xA002AC4E5478227Eu64)
+    assert_xxh3_vector(buf, 81u64, 0x5E8BAFB9F95FB803u64, 0x4952F58181AB0042u64)
+    assert_xxh3_vector(buf, 222u64, 0xF1AEBD597CEC6B3Au64, 0x337E09641B948717u64)
+}
+
+test "cyan4973_xxh3_128_long_vectors_and_streaming" {
+    let buf: [u8; 2400] = [0u8; 2400]
+    fill_xxhash_sanity_buf(mut buf)
+    // Official Cyan4973 XSUM_XXH128_testdata long inputs (seed = 0)
+    assert_xxh3_vector(buf, 403u64, 0xCDEB804D65C6DEA4u64, 0x1B6DE21E332DD73Du64)
+    assert_xxh3_vector(buf, 512u64, 0x617E49599013CB6Bu64, 0x18D2D110DCC9BCA1u64)
+    assert_xxh3_vector(buf, 2048u64, 0xDD59E2C3A5F038E0u64, 0xF736557FD47073A5u64)
+    assert_xxh3_vector(buf, 2240u64, 0x6E73A90539CF2948u64, 0xCCB134FBFA7CE49Du64)
+    assert_xxh3_vector(buf, 2367u64, 0xCB37AEB9E5D361EDu64, 0xE89C0F6FF369B427u64)
+}
+
+test "xxh3_128_big_endian_sri_and_hex_roundtrip" {
+    // Empty input: hi = 0x99aa06d3014798d8, lo = 0x6001c324468d497f
+    // Big-endian hex = "99aa06d3014798d86001c324468d497f"
+    let sri: Integrity = Integrity.from_data_with([], .Xxh3)
+    let (alg, hex) = sri.to_hex()?
+    assert alg == .Xxh3
+    assert hex == "99aa06d3014798d86001c324468d497f"
+    assert Integrity.from_hex(hex, .Xxh3)? == sri
+    assert sri.check([])? == .Xxh3
+    assert check_bytes(sri.to_string(), [])? == .Xxh3
+}
+
+test "xxh3_streaming_1byte_and_block_boundary_chunks" {
+    let buf: [u8; 1100] = [0u8; 1100]
+    fill_xxhash_sanity_buf(mut buf)
+    let slice: [u8] = buf[0u64..1089u64]
+    let (exp_lo, exp_hi) = xxh3_128(slice)
+
+    // Feed 1 byte at a time across 240, 256, 1024 boundaries
+    let st: Xxh3State = Xxh3State.new()
+    let i: u64 = 0u64
+    while i < slice.len() {
+        st.update(slice[i..i + 1u64])
+        i += 1u64
+    }
+    let (got_lo, got_hi) = st.digest_128()
+    assert got_lo == exp_lo && got_hi == exp_hi
+
+    // Feed 1025-byte chunk directly (hits `rem > XXH3_BLOCK_LEN` branch)
+    let st2: Xxh3State = Xxh3State.new()
+    st2.update(slice[0u64..1025u64])
+    st2.update(slice[1025u64..1089u64])
+    let (got_lo2, got_hi2) = st2.digest_128()
+    assert got_lo2 == exp_lo && got_hi2 == exp_hi
+}
+
+// ---------------------------------------------------------------------------
+// 5. Streaming `IntegrityOpts`, `IntegrityChecker` & `StreamChecker` Edge Cases
+// ---------------------------------------------------------------------------
+
+test "opts_all_five_algorithms_and_reset" {
+    let payload: [u8] = "The quick brown fox jumps over the lazy dog"
+    let opts: IntegrityOpts = IntegrityOpts.new()
+        .algorithm(.Xxh3)
+        .algorithm(.Sha1)
+        .algorithm(.Sha256)
+        .algorithm(.Sha384)
+        .algorithm(.Sha512)
+    opts.input(payload[0u64..10u64])
+    opts.input(payload[10u64..payload.len()])
+
+    let sri: Integrity = opts.result()
+    assert sri.len() == 5u64
+    assert sri.hashes[0u64].algorithm == .Sha512
+    assert sri.hashes[1u64].algorithm == .Sha384
+    assert sri.hashes[2u64].algorithm == .Sha256
+    assert sri.hashes[3u64].algorithm == .Sha1
+    assert sri.hashes[4u64].algorithm == .Xxh3
+
+    // Each individual hash must verify independently
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let single_str: str = sri.hashes[i].to_string()
+        assert check_bytes(single_str, payload)? == sri.hashes[i].algorithm
+        i += 1u64
+    }
+
+    // Adding algorithm after input must fail `AlreadyDisturbed`
+    let disturbed_err: Result<(), SsriError> = try opts.add_algorithm(.Sha256)
+    assert disturbed_err == .Err(.AlreadyDisturbed)
+
+    // Reset allows reuse
+    opts.reset()
+    opts.add_algorithm(.Sha256)?
+    opts.input("hello")
+    assert opts.result().to_string() == "sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ="
+}
+
+test "opts_duplicate_algorithm_parity" {
+    // In `ssri 9.2.0`, adding Sha256 twice emits two identical Sha256 hashes.
+    let sri: Integrity = IntegrityOpts.new()
+        .algorithm(.Sha256)
+        .algorithm(.Sha256)
+        .chain("hello")
+        .result()
+    assert sri.len() == 2u64
+    assert sri.hashes[0u64] == sri.hashes[1u64]
+
+    let buf: [u8; 160] = [0u8; 160]
+    let n: u64 = IntegrityOpts.new()
+        .algorithm(.Sha256)
+        .algorithm(.Sha256)
+        .chain("hello")
+        .finish_into(mut buf)?
+    assert std.bytes.eq(buf[0u64..n], sri.to_string())
+}
+
+test "stream_checker_chunked_all_algorithms" {
+    let data: [u8; 600] = [0u8; 600]
+    fill_xxhash_sanity_buf(mut data)
+    let algs: [Algorithm; 5] = [.Sha512, .Sha384, .Sha256, .Sha1, .Xxh3]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let alg: Algorithm = algs[i]
+        let sri_buf: [u8; 128] = [0u8; 128]
+        let slen: u64 = from_data_into(alg, data, mut sri_buf)?
+        let sri_slice: [u8] = sri_buf[0u64..slen]
+
+        let sc: StreamChecker = StreamChecker.new(sri_slice)?
+        assert sc.algorithm() == alg
+        sc.input(data[0u64..17u64])
+        sc.input(data[17u64..145u64])
+        sc.input(data[145u64..384u64])
+        sc.input(data[384u64..600u64])
+        assert sc.finish(sri_slice)? == alg
+
+        // Tampering one byte must fail
+        let bad_sc: StreamChecker = StreamChecker.new(sri_slice)?
+        bad_sc.input(data[0u64..599u64])
+        let last: [u8; 1] = [data[599u64] ^ 1u8]
+        bad_sc.input(last)
+        assert (try bad_sc.finish(sri_slice)).is_err()
+        i += 1u64
+    }
+}
+
+test "integrity_checker_empty_sri_fails_cleanly" {
+    let empty: Integrity = Integrity.empty()
+    let c: IntegrityChecker = IntegrityChecker.new(empty)
+    c.input("anything")
+    assert (try c.result()) == .Err(.IntegrityCheckError)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Zero-Alloc Views, Canonicalization (>32 Hashes Fallback), Buffers & `ct_eq`
+// ---------------------------------------------------------------------------
+
+test "parse_views_sort_stability_and_format" {
+    let raw: str = "sha1-aaa sha512-b1 sha256-c1 sha512-b2 sha256-c2 sha384-d1"
+    let views: [HashView; 8] = [HashView {
+        algorithm: .Sha512,
+        digest_start: 0u64,
+        digest_end: 0u64,
+        b64_end: 0u64,
+    }; 8]
+    let cnt: u64 = parse_views(raw, mut views)?
+    assert cnt == 6u64
+    assert views[0u64].algorithm == .Sha512 && std.bytes.eq(views[0u64].digest_slice(raw), "b1")
+    assert views[1u64].algorithm == .Sha512 && std.bytes.eq(views[1u64].digest_slice(raw), "b2")
+    assert views[2u64].algorithm == .Sha384 && std.bytes.eq(views[2u64].digest_slice(raw), "d1")
+    assert views[3u64].algorithm == .Sha256 && std.bytes.eq(views[3u64].digest_slice(raw), "c1")
+    assert views[4u64].algorithm == .Sha256 && std.bytes.eq(views[4u64].digest_slice(raw), "c2")
+    assert views[5u64].algorithm == .Sha1 && std.bytes.eq(views[5u64].digest_slice(raw), "aaa")
+
+    let out: [u8; 128] = [0u8; 128]
+    let n: u64 = format_views_into(views[0u64..cnt], raw, mut out)?
+    assert std.bytes.eq(out[0u64..n], "sha512-b1 sha512-b2 sha384-d1 sha256-c1 sha256-c2 sha1-aaa")
+}
+
+test "canonicalize_and_check_over_32_hashes_fallback" {
+    // Build a 36-hash SRI string (>32 views, >16 strongest hashes) to exercise fallback paths.
+    let s: str = ""
+    let i: u64 = 0u64
+    while i < 18u64 {
+        if i > 0u64 { s.push(" ") }
+        s.push("sha256-deadbeef")
+        s.push(" sha512-bad")
+        i += 1u64
+    }
+    s.push(" sha512-MJ7MSJwS1utMxA9QyQLytNDtd+5RGnx6m808qG1M2G+YndNbxf9JlnDaNCVbRbDP2DDoH2Bdz33FVC6TrpzXbw==")
+
+    assert check_bytes(s, "hello world")? == .Sha512
+
+    let out: [u8; 1024] = [0u8; 1024]
+    let n: u64 = canonicalize_into(s, mut out)?
+    let parsed: Integrity = Integrity.parse(s)?
+    assert std.bytes.eq(out[0u64..n], parsed.to_string())
+}
+
+test "from_data_multi_into_and_from_hex_into" {
+    let buf: [u8; 256] = [0u8; 256]
+    let n: u64 = from_data_multi_into(ALG_BIT_SHA512 | ALG_BIT_SHA256, "hello world", mut buf)?
+    let owned: Integrity = IntegrityOpts.new()
+        .algorithm(.Sha256)
+        .algorithm(.Sha512)
+        .chain("hello world")
+        .result()
+    assert std.bytes.eq(buf[0u64..n], owned.to_string())
+
+    let hex_buf: [u8; 128] = [0u8; 128]
+    let hn: u64 = from_hex_into(
+        "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        .Sha256,
+        mut hex_buf,
+    )?
+    assert std.bytes.eq(hex_buf[0u64..hn], "sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=")
+}
+
+test "zero_alloc_buffer_too_small_and_ct_eq" {
+    let tiny: [u8; 4] = [0u8; 4]
+    assert (try from_data_into(.Sha256, "hello", mut tiny)).is_err()
+    assert (try from_data_multi_into(ALG_BIT_SHA512, "hello", mut tiny)).is_err()
+    assert (try canonicalize_into("sha256-deadbeef", mut tiny)).is_err()
+    assert (try sri_to_hex_into("sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=", mut tiny)).is_err()
+    assert (try encode_hex_lower_into([1u8, 2u8, 3u8], mut tiny)).is_err()
+
+    let h1: Hash = Hash.new(.Sha256, "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=")
+    let h2: Hash = Hash.new(.Sha256, "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=")
+    let h3: Hash = Hash.new(.Sha256, "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCR=")
+    let h4: Hash = Hash.new(.Sha512, "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=")
+    assert Hash.ct_eq(h1, h2)
+    assert !Hash.ct_eq(h1, h3)
+    assert !Hash.ct_eq(h1, h4)
+}
+
+test "matches_bytes_zero_alloc_parity" {
+    let s1: str = "sha512-MJ7MSJwS1utMxA9QyQLytNDtd+5RGnx6m808qG1M2G+YndNbxf9JlnDaNCVbRbDP2DDoH2Bdz33FVC6TrpzXbw== sha256-uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek="
+    let s2: str = "sha256-uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek="
+    let s3: str = "sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ="
+
+    assert matches_bytes(s1, s2)? == .Some(.Sha256)
+    assert matches_bytes(s2, s1)? == .None
+    assert matches_bytes(s1, s3)? == .None
+    assert matches_bytes("", s2)? == .None
+    assert matches_bytes(s1, "")? == .None
+    assert (try matches_bytes("bad", s2)).is_err()
+    assert (try matches_bytes(s1, "bad")).is_err()
+}
+
+test "hash_view_is_valid_digest_checks_length_and_padding" {
+    let valid: str = "sha256-uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek="
+    let hv_ok: HashView = parse_hash_view(valid)?
+    assert hv_ok.is_valid_digest(valid)
+
+    let short_b64: str = "sha256-deadbeef"
+    let hv_short: HashView = parse_hash_view(short_b64)?
+    assert !hv_short.is_valid_digest(short_b64)
+
+    let bad_chars: str = "sha256-********************************************"
+    let hv_bad: HashView = parse_hash_view(bad_chars)?
+    assert !hv_bad.is_valid_digest(bad_chars)
+}
+
+test "integrity_format_into_and_iter_range" {
+    let sri: Integrity = IntegrityOpts.new()
+        .algorithm(.Sha384)
+        .algorithm(.Sha256)
+        .chain("hello world")
+        .result()
+    let buf: [u8; 200] = [0u8; 200]
+    let n: u64 = sri.format_into(mut buf)?
+    assert std.bytes.eq(buf[0u64..n], sri.to_string())
+
+    let it: IntegrityIter = IntegrityIter.range(0u64, n)
+    let first: Option<HashView> = it.next_view(buf[0u64..n])?
+    let second: Option<HashView> = it.next_view(buf[0u64..n])?
+    let third: Option<HashView> = it.next_view(buf[0u64..n])?
+    assert first is .Some(v1) && v1.algorithm == .Sha384
+    assert second is .Some(v2) && v2.algorithm == .Sha256
+    assert third is .None
+}
+
+test "multi_strongest_hash_second_and_third_match" {
+    // When multiple hashes share the strongest algorithm, matching ANY of them succeeds.
+    let sri: str = "sha256-deadbeef sha256-badc0ffee sha256-uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek="
+    assert check_bytes(sri, "hello world")? == .Sha256
+    assert Integrity.parse(sri)?.check("hello world")? == .Sha256
+    assert StreamChecker.new(sri)?.chain("hello ").chain("world").finish(sri)? == .Sha256
+}
+
+test "npm_lockfile_realistic_sha512_integrity" {
+    let tarball_sim: [u8] = "{\"name\":\"left-pad\",\"version\":\"1.3.0\"}"
+    let sri: Integrity = Integrity.from_data_with(tarball_sim, .Sha512)
+    let text: str = sri.to_string()
+    assert text.len() == Algorithm.Sha512.sri_len()
+    assert check_bytes(text, tarball_sim)? == .Sha512
+    let (alg, hex) = sri.to_hex()?
+    assert alg == .Sha512 && hex.len() == 128u64
+    assert Integrity.from_hex(hex, .Sha512)? == sri
+}
+
+test "hash_options_absent_and_empty_option" {
+    let plain: Hash = Hash.parse("sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=")?
+    assert plain.options() == .None
+    assert plain.base64_digest() == "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ="
+
+    let hv_plain: HashView = parse_hash_view("sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=")?
+    assert !hv_plain.has_options()
+    assert hv_plain.options_slice("sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=").len() == 0u64
+
+    let trailing_q: Hash = Hash.parse("sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=?")?
+    assert trailing_q.options() == .Some("")
+    assert trailing_q.base64_digest() == "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ="
+}
+
+test "algorithm_from_rank_and_bitmask_bijection" {
+    assert Algorithm.from_rank(0u8) == .Some(.Sha512) && Algorithm.Sha512.bit_mask() == ALG_BIT_SHA512
+    assert Algorithm.from_rank(1u8) == .Some(.Sha384) && Algorithm.Sha384.bit_mask() == ALG_BIT_SHA384
+    assert Algorithm.from_rank(2u8) == .Some(.Sha256) && Algorithm.Sha256.bit_mask() == ALG_BIT_SHA256
+    assert Algorithm.from_rank(3u8) == .Some(.Sha1) && Algorithm.Sha1.bit_mask() == ALG_BIT_SHA1
+    assert Algorithm.from_rank(4u8) == .Some(.Xxh3) && Algorithm.Xxh3.bit_mask() == ALG_BIT_XXH3
+    assert Algorithm.from_rank(5u8) == .None
+    assert Algorithm.from_rank(255u8) == .None
+}
+
+test "integrity_to_hex_into_and_from_str_data" {
+    let sri: Integrity = Integrity.from_str_data("hello")
+    let buf: [u8; 64] = [0u8; 64]
+    let (alg, n) = sri.to_hex_into(mut buf)?
+    assert alg == .Sha256 && n == 64u64
+    assert std.bytes.eq(buf[0u64..n], "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+
+    let small: [u8; 16] = [0u8; 16]
+    assert (try sri.to_hex_into(mut small)).is_err()
+}
+
+test "opts_try_algorithm_error_after_chain" {
+    let opts: IntegrityOpts = IntegrityOpts.new().try_algorithm(.Sha256)?.chain("data")
+    let res: Result<IntegrityOpts, SsriError> = try opts.try_algorithm(.Sha512)
+    assert res.is_err()
+}
+
+test "check_bytes_w3c_rejects_non_standard_only_algorithms" {
+    // Per W3C SRI spec, sha1 and xxh3 are not browser-standard SRI algorithms.
+    let only_sha1: str = "sha1-Kq5sNclPz7QV2+lfQIuc6R7oRu0="
+    assert check_bytes(only_sha1, "hello world")? == .Sha1
+    assert (try check_bytes_w3c(only_sha1, "hello world")).is_err()
+
+    let only_unknown: str = "md5-deadbeef blake3-abc"
+    assert (try check_bytes_w3c(only_unknown, "hello world")).is_err()
+}
+
+test "parse_views_buffer_too_small_and_empty" {
+    let views: [HashView; 2] = [HashView {
+        algorithm: .Sha512,
+        digest_start: 0u64,
+        digest_end: 0u64,
+        b64_end: 0u64,
+    }; 2]
+    assert parse_views("   \t\n ", mut views)? == 0u64
+    assert (try parse_views("sha256-a sha384-b sha512-c", mut views)).is_err()
+}
+
+test "concat_preserves_non_adjacent_duplicates_like_rust_dedup" {
+    // Exact parity with Rust `Vec::dedup()` (only collapses consecutive duplicates).
+    let a: Integrity = Integrity.parse("sha256-aaa sha256-bbb")?
+    let b: Integrity = Integrity.parse("sha256-aaa")?
+    let c: Integrity = a.concat(b)
+    assert c.to_string() == "sha256-aaa sha256-bbb sha256-aaa"
+
+    // Adjacent duplicates ARE collapsed.
+    let d: Integrity = Integrity.parse("sha256-aaa")?
+    let e: Integrity = d.concat(d.duplicate())
+    assert e.to_string() == "sha256-aaa"
+}
+
+test "parse_hash_view_range_embedded_slice" {
+    let line: [u8] = "integrity=\"sha384-/b2OdaZ/KfcBpOBAOF4uI5hjA+oQI5IRr5B/y7g1eLPkF8txzmRu/QgZ3YwIjeG9\""
+    let hv: HashView = parse_hash_view_range(line, 11u64, line.len() - 1u64)?
+    assert hv.algorithm == .Sha384
+    assert hv.is_valid_digest(line)
+    assert std.bytes.eq(hv.digest_slice(line), "/b2OdaZ/KfcBpOBAOF4uI5hjA+oQI5IRr5B/y7g1eLPkF8txzmRu/QgZ3YwIjeG9")
+}
+
+test "unicode_whitespace_edge_cases_all_codepoints" {
+    // NEL (U+0085), Ogham space (U+1680), En Quad (U+2000), Narrow NBSP (U+202F), Med Math Space (U+205F)
+    let raw: str = "\u{0085}sha1-a\u{1680}sha256-b\u{2000}sha384-c\u{202F}sha512-d\u{205F}"
+    let sri: Integrity = Integrity.parse(raw)?
+    assert sri.to_string() == "sha512-d sha384-c sha256-b sha1-a"
+}
+
+test "streaming_sha1_sha256_sha384_sha512_multi_block_exact" {
+    // 1,000-byte payload spanning multiple 64-byte (SHA-1/256) and 128-byte (SHA-384/512) blocks
+    let data: [u8; 1000] = [0u8; 1000]
+    let i: u64 = 0u64
+    while i < 1000u64 {
+        data[i] = ((i * 37u64 + 11u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    let oneshot: [u8; 320] = [0u8; 320]
+    let mask: u8 = ALG_BIT_SHA512 | ALG_BIT_SHA384 | ALG_BIT_SHA256 | ALG_BIT_SHA1 | ALG_BIT_XXH3
+    let olen: u64 = from_data_multi_into(mask, data, mut oneshot)?
+
+    let opts: IntegrityOpts = IntegrityOpts.new()
+        .algorithm(.Sha512)
+        .algorithm(.Sha384)
+        .algorithm(.Sha256)
+        .algorithm(.Sha1)
+        .algorithm(.Xxh3)
+    opts.input(data[0u64..55u64])
+    opts.input(data[55u64..119u64])
+    opts.input(data[119u64..256u64])
+    opts.input(data[256u64..777u64])
+    opts.input(data[777u64..1000u64])
+
+    let streamed: [u8; 320] = [0u8; 320]
+    let slen: u64 = opts.finish_into(mut streamed)?
+    assert slen == olen && std.bytes.eq(streamed[0u64..slen], oneshot[0u64..olen])
+}
+
+test "parse_integrity_error_byte_offset" {
+    let r1: Result<HashView, SsriError> = try parse_hash_view("   md5-abc")
+    assert r1 == .Err(.ParseIntegrityError { at: 3u64 })
+
+    let r2: Result<Integrity, SsriError> = try Integrity.parse("sha256-ok badalg-nope")
+    assert r2 == .Err(.ParseIntegrityError { at: 10u64 })
+}
+

@@ -1,0 +1,14 @@
+/// Pure Blood zero-allocation W3C Subresource Integrity (SRI) library with full
+/// semantic parity against `ssri 9.2.0` (`Algorithm`, `HashView`, `Hash`,
+/// `Integrity`, `IntegrityOpts`, `IntegrityChecker`, `StreamChecker`, streaming
+/// and one-shot SHA-512 / SHA-384 / SHA-256 / SHA-1 / XXH3-128 hashing,
+/// constant-time verification, `from_data`, `from_hex`, `to_hex`, `matches`,
+/// `pick_algorithm`, `concat`, `merge`, and W3C `?opt` metadata helpers).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "ssri_integrity"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

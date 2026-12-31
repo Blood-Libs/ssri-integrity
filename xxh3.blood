@@ -1,0 +1,559 @@
+/// Pure Blood zero-allocation XXH3-128 (one-shot and streaming, default seed 0)
+/// for `Algorithm.Xxh3` parity with `ssri 9.2.0` (`xxhash-rust 0.8.6`).
+///
+/// Implements the official Cyan4973 xxHash XXH3-128 specification with zero `unsafe`,
+/// zero heap allocations (`@budget(max_heap_allocs: 0)` proven), and exact bit-for-bit
+/// agreement with `xxhash_rust::xxh3::Xxh3::digest128().to_be_bytes()` across all
+/// input sizes (`0`, `1..=3`, `4..=8`, `9..=16`, `17..=128`, `129..=240`, `241+`)
+/// and arbitrary streaming chunk boundaries.
+namespace ssri_integrity
+
+priv const XXH32_PRIME_1: u64 = 0x9E37_79B1u64
+priv const XXH32_PRIME_2: u64 = 0x85EB_CA77u64
+priv const XXH32_PRIME_3: u64 = 0xC2B2_AE3Du64
+
+priv const XXH64_PRIME_1: u64 = 0x9E37_79B1_85EB_CA87u64
+priv const XXH64_PRIME_2: u64 = 0xC2B2_AE3D_27D4_EB4Fu64
+priv const XXH64_PRIME_3: u64 = 0x1656_67B1_9E37_79F9u64
+priv const XXH64_PRIME_4: u64 = 0x85EB_CA77_C2B2_AE63u64
+priv const XXH64_PRIME_5: u64 = 0x27D4_EB2F_1656_67C5u64
+
+priv const XXH3_STRIPE_LEN: u64 = 64u64
+priv const XXH3_SECRET_CONSUME_RATE: u64 = 8u64
+priv const XXH3_SECRET_SIZE: u64 = 192u64
+priv const XXH3_SECRET_SIZE_MIN: u64 = 136u64
+priv const XXH3_MID_SIZE_MAX: u64 = 240u64
+priv const XXH3_BUF_SIZE: u64 = 256u64
+priv const XXH3_BUF_STRIPES: u64 = 4u64
+priv const XXH3_STRIPES_PER_BLOCK: u64 = 16u64
+priv const XXH3_BLOCK_LEN: u64 = 1024u64
+priv const XXH3_SECRET_MERGEACCS_START: u64 = 11u64
+priv const XXH3_SECRET_LASTACC_START: u64 = 7u64
+
+priv const XXH3_INIT_ACC: [u64; 8] = [
+    XXH32_PRIME_3,
+    XXH64_PRIME_1,
+    XXH64_PRIME_2,
+    XXH64_PRIME_3,
+    XXH64_PRIME_4,
+    XXH32_PRIME_2,
+    XXH64_PRIME_5,
+    XXH32_PRIME_1,
+]
+
+/// Official XXH3 192-byte default pseudorandom secret.
+priv const XXH3_DEFAULT_SECRET: [u8; 192] = [
+    0xb8u8, 0xfeu8, 0x6cu8, 0x39u8, 0x23u8, 0xa4u8, 0x4bu8, 0xbeu8,
+    0x7cu8, 0x01u8, 0x81u8, 0x2cu8, 0xf7u8, 0x21u8, 0xadu8, 0x1cu8,
+    0xdeu8, 0xd4u8, 0x6du8, 0xe9u8, 0x83u8, 0x90u8, 0x97u8, 0xdbu8,
+    0x72u8, 0x40u8, 0xa4u8, 0xa4u8, 0xb7u8, 0xb3u8, 0x67u8, 0x1fu8,
+    0xcbu8, 0x79u8, 0xe6u8, 0x4eu8, 0xccu8, 0xc0u8, 0xe5u8, 0x78u8,
+    0x82u8, 0x5au8, 0xd0u8, 0x7du8, 0xccu8, 0xffu8, 0x72u8, 0x21u8,
+    0xb8u8, 0x08u8, 0x46u8, 0x74u8, 0xf7u8, 0x43u8, 0x24u8, 0x8eu8,
+    0xe0u8, 0x35u8, 0x90u8, 0xe6u8, 0x81u8, 0x3au8, 0x26u8, 0x4cu8,
+    0x3cu8, 0x28u8, 0x52u8, 0xbbu8, 0x91u8, 0xc3u8, 0x00u8, 0xcbu8,
+    0x88u8, 0xd0u8, 0x65u8, 0x8bu8, 0x1bu8, 0x53u8, 0x2eu8, 0xa3u8,
+    0x71u8, 0x64u8, 0x48u8, 0x97u8, 0xa2u8, 0x0du8, 0xf9u8, 0x4eu8,
+    0x38u8, 0x19u8, 0xefu8, 0x46u8, 0xa9u8, 0xdeu8, 0xacu8, 0xd8u8,
+    0xa8u8, 0xfau8, 0x76u8, 0x3fu8, 0xe3u8, 0x9cu8, 0x34u8, 0x3fu8,
+    0xf9u8, 0xdcu8, 0xbbu8, 0xc7u8, 0xc7u8, 0x0bu8, 0x4fu8, 0x1du8,
+    0x8au8, 0x51u8, 0xe0u8, 0x4bu8, 0xcdu8, 0xb4u8, 0x59u8, 0x31u8,
+    0xc8u8, 0x9fu8, 0x7eu8, 0xc9u8, 0xd9u8, 0x78u8, 0x73u8, 0x64u8,
+    0xeau8, 0xc5u8, 0xacu8, 0x83u8, 0x34u8, 0xd3u8, 0xebu8, 0xc3u8,
+    0xc5u8, 0x81u8, 0xa0u8, 0xffu8, 0xfau8, 0x13u8, 0x63u8, 0xebu8,
+    0x17u8, 0x0du8, 0xddu8, 0x51u8, 0xb7u8, 0xf0u8, 0xdau8, 0x49u8,
+    0xd3u8, 0x16u8, 0x55u8, 0x26u8, 0x29u8, 0xd4u8, 0x68u8, 0x9eu8,
+    0x2bu8, 0x16u8, 0xbeu8, 0x58u8, 0x7du8, 0x47u8, 0xa1u8, 0xfcu8,
+    0x8fu8, 0xf8u8, 0xb8u8, 0xd1u8, 0x7au8, 0xd0u8, 0x31u8, 0xceu8,
+    0x45u8, 0xcbu8, 0x3au8, 0x8fu8, 0x95u8, 0x16u8, 0x04u8, 0x28u8,
+    0xafu8, 0xd7u8, 0xfbu8, 0xcau8, 0xbbu8, 0x4bu8, 0x40u8, 0x7eu8,
+]
+
+@inline(always)
+@overflow(wrap)
+priv fn xxh64_avalanche(v0: u64) -> u64 {
+    let v: u64 = v0 ^ (v0 >> 33u64)
+    v = v * XXH64_PRIME_2
+    v = v ^ (v >> 29u64)
+    v = v * XXH64_PRIME_3
+    v ^ (v >> 32u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn xxh3_avalanche(v0: u64) -> u64 {
+    let v: u64 = v0 ^ (v0 >> 37u64)
+    v = v * 0x1656_6791_9E37_79F9u64
+    v ^ (v >> 32u64)
+}
+
+@inline(always)
+priv fn xxh3_mul128_fold64(lhs: u64, rhs: u64) -> u64 {
+    let w: std.u64.Wide = std.u64.mul_wide(lhs, rhs)
+    w.lo ^ w.hi
+}
+
+@inline(always)
+priv fn xxh3_secret_u32(off: u64) -> u32 {
+    std.bytes.load_u32_le(XXH3_DEFAULT_SECRET, off)
+}
+
+@inline(always)
+priv fn xxh3_secret_u64(off: u64) -> u64 {
+    std.bytes.load_u64_le(XXH3_DEFAULT_SECRET, off)
+}
+
+@inline(always)
+priv fn xxh3_mix16_b(input: [u8], in_off: u64, sec_off: u64) -> u64 {
+    let in_lo: u64 = std.bytes.load_u64_le(input, in_off) ^ xxh3_secret_u64(sec_off)
+    let in_hi: u64 = std.bytes.load_u64_le(input, in_off + 8u64) ^ xxh3_secret_u64(sec_off + 8u64)
+    xxh3_mul128_fold64(in_lo, in_hi)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn xxh3_mix32_b(
+    mut acc_lo: u64,
+    mut acc_hi: u64,
+    input: [u8],
+    off1: u64,
+    off2: u64,
+    sec_off: u64,
+) {
+    let a0: u64 = std.bytes.load_u64_le(input, off1)
+    let a1: u64 = std.bytes.load_u64_le(input, off1 + 8u64)
+    let b0: u64 = std.bytes.load_u64_le(input, off2)
+    let b1: u64 = std.bytes.load_u64_le(input, off2 + 8u64)
+
+    acc_lo = acc_lo + xxh3_mul128_fold64(a0 ^ xxh3_secret_u64(sec_off), a1 ^ xxh3_secret_u64(sec_off + 8u64))
+    acc_lo = acc_lo ^ (b0 + b1)
+
+    acc_hi = acc_hi + xxh3_mul128_fold64(b0 ^ xxh3_secret_u64(sec_off + 16u64), b1 ^ xxh3_secret_u64(sec_off + 24u64))
+    acc_hi = acc_hi ^ (a0 + a1)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn xxh3_128_1to3(input: [u8]) -> (u64, u64) {
+    let n: u64 = input.len()
+    let c1: u32 = input[0u64].to_u32()
+    let c2: u32 = input[n >> 1u64].to_u32()
+    let c3: u32 = input[n - 1u64].to_u32()
+    let in_lo: u32 = (c1 << 16u32) | (c2 << 24u32) | c3 | (n.to_u32() << 8u32)
+    let in_hi: u32 = in_lo.swap_bytes().rotate_left(13u32)
+
+    let flip_lo: u64 = xxh3_secret_u32(0u64).to_u64() ^ xxh3_secret_u32(4u64).to_u64()
+    let flip_hi: u64 = xxh3_secret_u32(8u64).to_u64() ^ xxh3_secret_u32(12u64).to_u64()
+    (xxh64_avalanche(in_lo.to_u64() ^ flip_lo), xxh64_avalanche(in_hi.to_u64() ^ flip_hi))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn xxh3_128_4to8(input: [u8]) -> (u64, u64) {
+    let n: u64 = input.len()
+    let lo32: u64 = std.bytes.load_u32_le(input, 0u64).to_u64()
+    let hi32: u64 = std.bytes.load_u32_le(input, n - 4u64).to_u64()
+    let in64: u64 = lo32 + (hi32 << 32u64)
+
+    let flip: u64 = xxh3_secret_u64(16u64) ^ xxh3_secret_u64(24u64)
+    let keyed: u64 = in64 ^ flip
+    let w: std.u64.Wide = std.u64.mul_wide(keyed, XXH64_PRIME_1 + (n << 2u64))
+
+    let hi: u64 = w.hi + (w.lo << 1u64)
+    let lo: u64 = w.lo ^ (hi >> 3u64)
+    lo = (lo ^ (lo >> 35u64)) * 0x9FB2_1C65_1E98_DF25u64
+    lo = lo ^ (lo >> 28u64)
+    (lo, xxh3_avalanche(hi))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn xxh3_128_9to16(input: [u8]) -> (u64, u64) {
+    let n: u64 = input.len()
+    let flip_lo: u64 = xxh3_secret_u64(32u64) ^ xxh3_secret_u64(40u64)
+    let flip_hi: u64 = xxh3_secret_u64(48u64) ^ xxh3_secret_u64(56u64)
+    let in_lo: u64 = std.bytes.load_u64_le(input, 0u64)
+    let in_hi: u64 = std.bytes.load_u64_le(input, n - 8u64)
+
+    let w: std.u64.Wide = std.u64.mul_wide(in_lo ^ in_hi ^ flip_lo, XXH64_PRIME_1)
+    let mul_lo: u64 = w.lo + ((n - 1u64) << 54u64)
+    let ih: u64 = in_hi ^ flip_hi
+    let mul_hi: u64 = w.hi + ih + ((ih & 0xFFFF_FFFFu64) * (XXH32_PRIME_2 - 1u64))
+    mul_lo = mul_lo ^ mul_hi.swap_bytes()
+
+    let r: std.u64.Wide = std.u64.mul_wide(mul_lo, XXH64_PRIME_2)
+    let res_hi: u64 = r.hi + (mul_hi * XXH64_PRIME_2)
+    (xxh3_avalanche(r.lo), xxh3_avalanche(res_hi))
+}
+
+@inline(always)
+priv fn xxh3_128_0to16(input: [u8]) -> (u64, u64) {
+    let n: u64 = input.len()
+    if n > 8u64 {
+        xxh3_128_9to16(input)
+    } else if n >= 4u64 {
+        xxh3_128_4to8(input)
+    } else if n > 0u64 {
+        xxh3_128_1to3(input)
+    } else {
+        let flip_lo: u64 = xxh3_secret_u64(64u64) ^ xxh3_secret_u64(72u64)
+        let flip_hi: u64 = xxh3_secret_u64(80u64) ^ xxh3_secret_u64(88u64)
+        (xxh64_avalanche(flip_lo), xxh64_avalanche(flip_hi))
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn xxh3_128_17to128(input: [u8]) -> (u64, u64) {
+    let n: u64 = input.len()
+    let lo: u64 = n * XXH64_PRIME_1
+    let hi: u64 = 0u64
+
+    if n > 32u64 {
+        if n > 64u64 {
+            if n > 96u64 {
+                xxh3_mix32_b(mut lo, mut hi, input, 48u64, n - 64u64, 96u64)
+            }
+            xxh3_mix32_b(mut lo, mut hi, input, 32u64, n - 48u64, 64u64)
+        }
+        xxh3_mix32_b(mut lo, mut hi, input, 16u64, n - 32u64, 32u64)
+    }
+    xxh3_mix32_b(mut lo, mut hi, input, 0u64, n - 16u64, 0u64)
+
+    let res_lo: u64 = lo + hi
+    let res_hi: u64 = (lo * XXH64_PRIME_1) + (hi * XXH64_PRIME_4) + (n * XXH64_PRIME_2)
+    (xxh3_avalanche(res_lo), 0u64 - xxh3_avalanche(res_hi))
+}
+
+@overflow(wrap)
+priv fn xxh3_128_129to240(input: [u8]) -> (u64, u64) {
+    let n: u64 = input.len()
+    let nb_rounds: u64 = n / 32u64
+    let lo: u64 = n * XXH64_PRIME_1
+    let hi: u64 = 0u64
+
+    let idx: u64 = 0u64
+    while idx < 4u64 {
+        let off: u64 = idx * 32u64
+        xxh3_mix32_b(mut lo, mut hi, input, off, off + 16u64, off)
+        idx += 1u64
+    }
+
+    lo = xxh3_avalanche(lo)
+    hi = xxh3_avalanche(hi)
+
+    while idx < nb_rounds {
+        let off: u64 = idx * 32u64
+        xxh3_mix32_b(mut lo, mut hi, input, off, off + 16u64, 3u64 + (32u64 * (idx - 4u64)))
+        idx += 1u64
+    }
+
+    // SECRET_SIZE_MIN (136) - LAST_OFFSET (17) - 16 = 103
+    xxh3_mix32_b(mut lo, mut hi, input, n - 16u64, n - 32u64, 103u64)
+    let res_lo: u64 = lo + hi
+    let res_hi: u64 = (lo * XXH64_PRIME_1) + (hi * XXH64_PRIME_4) + (n * XXH64_PRIME_2)
+    (xxh3_avalanche(res_lo), 0u64 - xxh3_avalanche(res_hi))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn xxh3_accumulate_512(mut acc: [u64; 8], input: [u8], in_off: u64, sec_off: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let data_val: u64 = std.bytes.load_u64_le(input, in_off + (i * 8u64))
+        let data_key: u64 = data_val ^ xxh3_secret_u64(sec_off + (i * 8u64))
+        acc[i ^ 1u64] = acc[i ^ 1u64] + data_val
+        let lo32: u64 = data_key & 0xFFFF_FFFFu64
+        let hi32: u64 = data_key >> 32u64
+        acc[i] = acc[i] + (lo32 * hi32)
+        i += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn xxh3_accumulate_loop(
+    mut acc: [u64; 8],
+    input: [u8],
+    in_off: u64,
+    sec_off: u64,
+    nb_stripes: u64,
+) {
+    let s: u64 = 0u64
+    while s < nb_stripes {
+        xxh3_accumulate_512(
+            mut acc,
+            input,
+            in_off + (s * XXH3_STRIPE_LEN),
+            sec_off + (s * XXH3_SECRET_CONSUME_RATE),
+        )
+        s += 1u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn xxh3_scramble_acc(mut acc: [u64; 8]) {
+    // DEFAULT_SECRET_SIZE (192) - STRIPE_LEN (64) = 128
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let key: u64 = xxh3_secret_u64(128u64 + (i * 8u64))
+        let v: u64 = (acc[i] ^ (acc[i] >> 47u64)) ^ key
+        acc[i] = v * XXH32_PRIME_1
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn xxh3_merge_accs(acc: [u64; 8], sec_off: u64, start: u64) -> u64 {
+    let res: u64 = start
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let a: u64 = acc[i * 2u64] ^ xxh3_secret_u64(sec_off + (i * 16u64))
+        let b: u64 = acc[(i * 2u64) + 1u64] ^ xxh3_secret_u64(sec_off + (i * 16u64) + 8u64)
+        res = res + xxh3_mul128_fold64(a, b)
+        i += 1u64
+    }
+    xxh3_avalanche(res)
+}
+
+@overflow(wrap)
+priv fn xxh3_128_long(input: [u8]) -> (u64, u64) {
+    let n: u64 = input.len()
+    let acc: [u64; 8] = XXH3_INIT_ACC
+    let nb_blocks: u64 = (n - 1u64) / XXH3_BLOCK_LEN
+
+    let b: u64 = 0u64
+    while b < nb_blocks {
+        xxh3_accumulate_loop(mut acc, input, b * XXH3_BLOCK_LEN, 0u64, XXH3_STRIPES_PER_BLOCK)
+        xxh3_scramble_acc(mut acc)
+        b += 1u64
+    }
+
+    let nb_stripes: u64 = ((n - 1u64) - (nb_blocks * XXH3_BLOCK_LEN)) / XXH3_STRIPE_LEN
+    xxh3_accumulate_loop(mut acc, input, nb_blocks * XXH3_BLOCK_LEN, 0u64, nb_stripes)
+    // 192 - 64 - 7 = 121
+    xxh3_accumulate_512(mut acc, input, n - XXH3_STRIPE_LEN, 121u64)
+
+    let lo: u64 = xxh3_merge_accs(acc, XXH3_SECRET_MERGEACCS_START, n * XXH64_PRIME_1)
+    // 192 - 64 - 11 = 117
+    let hi: u64 = xxh3_merge_accs(acc, 117u64, ~(n * XXH64_PRIME_2))
+    (lo, hi)
+}
+
+/// Compute one-shot 128-bit XXH3 hash (seed 0, default secret) returning `(lo, hi)`.
+pub fn xxh3_128(input: [u8]) -> (u64, u64) {
+    let n: u64 = input.len()
+    if n <= 16u64 {
+        xxh3_128_0to16(input)
+    } else if n <= 128u64 {
+        xxh3_128_17to128(input)
+    } else if n <= XXH3_MID_SIZE_MAX {
+        xxh3_128_129to240(input)
+    } else {
+        xxh3_128_long(input)
+    }
+}
+
+/// Compute one-shot 128-bit XXH3 digest into `out[0..16]` in big-endian byte order
+/// (matching `ssri 9.2.0`'s `Xxh3::digest128().to_be_bytes()`).
+@inline
+pub fn xxh3_128_be_into(input: [u8], mut out: [u8]) requires out.len() >= 16u64 {
+    let (lo, hi) = xxh3_128(input)
+    std.bytes.store_u64_le_slice(mut out, 0u64, hi.swap_bytes())
+    std.bytes.store_u64_le_slice(mut out, 8u64, lo.swap_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// Streaming XXH3-128 State (Zero Heap Allocations)
+// ---------------------------------------------------------------------------
+
+/// Streaming XXH3-128 hasher (seed 0, default secret, zero heap allocations).
+pub struct Xxh3State {
+    priv acc: [u64; 8]
+    priv buffer: [u8; 256]
+    priv buffered_size: u64
+    priv nb_stripes_acc: u64
+    priv total_len: u64
+}
+
+/// Create a fresh streaming XXH3-128 hasher.
+@inline
+pub fn Xxh3State.new() -> Xxh3State {
+    Xxh3State {
+        acc: XXH3_INIT_ACC,
+        buffer: [0u8; 256],
+        buffered_size: 0u64,
+        nb_stripes_acc: 0u64,
+        total_len: 0u64,
+    }
+}
+
+/// Reset a streaming XXH3-128 hasher to its initial empty state.
+@inline
+pub fn Xxh3State.reset(mut st: Xxh3State) {
+    st.acc = XXH3_INIT_ACC
+    st.buffered_size = 0u64
+    st.nb_stripes_acc = 0u64
+    st.total_len = 0u64
+}
+
+@inline
+@overflow(trap)
+priv fn xxh3_copy_bytes(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        dst[dst_off + i] = src[src_off + i]
+        i += 1u64
+    }
+}
+
+@inline
+priv fn xxh3_consume_stripes(
+    mut acc: [u64; 8],
+    nb_stripes: u64,
+    nb_stripes_acc: u64,
+    input: [u8],
+    in_off: u64,
+) -> u64 {
+    if (XXH3_STRIPES_PER_BLOCK - nb_stripes_acc) <= nb_stripes {
+        let stripes_to_end: u64 = XXH3_STRIPES_PER_BLOCK - nb_stripes_acc
+        let stripes_after_end: u64 = nb_stripes - stripes_to_end
+        xxh3_accumulate_loop(
+            mut acc,
+            input,
+            in_off,
+            nb_stripes_acc * XXH3_SECRET_CONSUME_RATE,
+            stripes_to_end,
+        )
+        xxh3_scramble_acc(mut acc)
+        xxh3_accumulate_loop(
+            mut acc,
+            input,
+            in_off + (stripes_to_end * XXH3_STRIPE_LEN),
+            0u64,
+            stripes_after_end,
+        )
+        stripes_after_end
+    } else {
+        xxh3_accumulate_loop(
+            mut acc,
+            input,
+            in_off,
+            nb_stripes_acc * XXH3_SECRET_CONSUME_RATE,
+            nb_stripes,
+        )
+        nb_stripes_acc + nb_stripes
+    }
+}
+
+/// Absorb an arbitrary-length byte chunk into the streaming XXH3-128 state.
+@overflow(wrap)
+pub fn Xxh3State.update(mut st: Xxh3State, data: [u8]) {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return
+    }
+    st.total_len = st.total_len + n
+
+    if n + st.buffered_size <= XXH3_BUF_SIZE {
+        xxh3_copy_bytes(mut st.buffer, st.buffered_size, data, 0u64, n)
+        st.buffered_size = st.buffered_size + n
+        return
+    }
+
+    let pos: u64 = 0u64
+    if st.buffered_size > 0u64 {
+        let fill_len: u64 = XXH3_BUF_SIZE - st.buffered_size
+        xxh3_copy_bytes(mut st.buffer, st.buffered_size, data, 0u64, fill_len)
+        st.nb_stripes_acc = xxh3_consume_stripes(
+            mut st.acc,
+            XXH3_BUF_STRIPES,
+            st.nb_stripes_acc,
+            st.buffer,
+            0u64,
+        )
+        pos = fill_len
+        st.buffered_size = 0u64
+    }
+
+    let rem: u64 = n - pos
+    if rem > XXH3_BLOCK_LEN {
+        let nb_stripes: u64 = (rem - 1u64) / XXH3_STRIPE_LEN
+        let stripes_to_end: u64 = XXH3_STRIPES_PER_BLOCK - st.nb_stripes_acc
+        xxh3_accumulate_loop(
+            mut st.acc,
+            data,
+            pos,
+            st.nb_stripes_acc * XXH3_SECRET_CONSUME_RATE,
+            stripes_to_end,
+        )
+        xxh3_scramble_acc(mut st.acc)
+        st.nb_stripes_acc = 0u64
+        pos += stripes_to_end * XXH3_STRIPE_LEN
+        nb_stripes -= stripes_to_end
+
+        while nb_stripes >= XXH3_STRIPES_PER_BLOCK {
+            xxh3_accumulate_loop(mut st.acc, data, pos, 0u64, XXH3_STRIPES_PER_BLOCK)
+            xxh3_scramble_acc(mut st.acc)
+            pos += XXH3_BLOCK_LEN
+            nb_stripes -= XXH3_STRIPES_PER_BLOCK
+        }
+
+        xxh3_accumulate_loop(mut st.acc, data, pos, 0u64, nb_stripes)
+        pos += nb_stripes * XXH3_STRIPE_LEN
+        st.nb_stripes_acc = nb_stripes
+        // Preserve the last 64 bytes consumed in the tail of buffer for short-tail catchup.
+        xxh3_copy_bytes(mut st.buffer, XXH3_BUF_SIZE - XXH3_STRIPE_LEN, data, pos - XXH3_STRIPE_LEN, XXH3_STRIPE_LEN)
+    } else if rem > XXH3_BUF_SIZE {
+        while n - pos > XXH3_BUF_SIZE {
+            st.nb_stripes_acc = xxh3_consume_stripes(
+                mut st.acc,
+                XXH3_BUF_STRIPES,
+                st.nb_stripes_acc,
+                data,
+                pos,
+            )
+            pos += XXH3_BUF_SIZE
+        }
+        xxh3_copy_bytes(mut st.buffer, XXH3_BUF_SIZE - XXH3_STRIPE_LEN, data, pos - XXH3_STRIPE_LEN, XXH3_STRIPE_LEN)
+    }
+
+    let tail: u64 = n - pos
+    xxh3_copy_bytes(mut st.buffer, 0u64, data, pos, tail)
+    st.buffered_size = tail
+}
+
+/// Finalize the streaming XXH3-128 state without mutating `st`, returning `(lo, hi)`.
+@overflow(wrap)
+pub fn Xxh3State.digest_128(st: Xxh3State) -> (u64, u64) {
+    if st.total_len <= XXH3_MID_SIZE_MAX {
+        return xxh3_128(st.buffer[0u64..st.buffered_size])
+    }
+
+    let acc: [u64; 8] = st.acc
+    if st.buffered_size >= XXH3_STRIPE_LEN {
+        let nb_stripes: u64 = (st.buffered_size - 1u64) / XXH3_STRIPE_LEN
+        let _ = xxh3_consume_stripes(mut acc, nb_stripes, st.nb_stripes_acc, st.buffer, 0u64)
+        xxh3_accumulate_512(mut acc, st.buffer, st.buffered_size - XXH3_STRIPE_LEN, 121u64)
+    } else {
+        let last_stripe: [u8; 64] = [0u8; 64]
+        let catchup: u64 = XXH3_STRIPE_LEN - st.buffered_size
+        xxh3_copy_bytes(mut last_stripe, 0u64, st.buffer, XXH3_BUF_SIZE - catchup, catchup)
+        xxh3_copy_bytes(mut last_stripe, catchup, st.buffer, 0u64, st.buffered_size)
+        xxh3_accumulate_512(mut acc, last_stripe, 0u64, 121u64)
+    }
+
+    let lo: u64 = xxh3_merge_accs(acc, XXH3_SECRET_MERGEACCS_START, st.total_len * XXH64_PRIME_1)
+    let hi: u64 = xxh3_merge_accs(acc, 117u64, ~(st.total_len * XXH64_PRIME_2))
+    (lo, hi)
+}
+
+/// Write the finalized big-endian 16-byte XXH3-128 digest into `out[0..16]`.
+@inline
+pub fn Xxh3State.finish_be_into(st: Xxh3State, mut out: [u8]) requires out.len() >= 16u64 {
+    let (lo, hi) = st.digest_128()
+    std.bytes.store_u64_le_slice(mut out, 0u64, hi.swap_bytes())
+    std.bytes.store_u64_le_slice(mut out, 8u64, lo.swap_bytes())
+}

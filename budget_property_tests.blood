@@ -1,0 +1,377 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property
+/// tests, and zero-trap fuzzing suites for `ssri_integrity`.
+namespace ssri_integrity
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_parse_and_iter() -> u64 fails { SsriError } {
+    let sri: [u8] = "  sha1-Kq5sNclPz7QV2+lfQIuc6R7oRu0= sha512-MJ7MSJwS1utMxA9QyQLytNDtd+5RGnx6m808qG1M2G+YndNbxf9JlnDaNCVbRbDP2DDoH2Bdz33FVC6TrpzXbw== sha256-uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek=?ct=text/javascript  "
+    let views: [HashView; 8] = [HashView {
+        algorithm: .Sha512,
+        digest_start: 0u64,
+        digest_end: 0u64,
+        b64_end: 0u64,
+    }; 8]
+    let cnt: u64 = parse_views(sri, mut views)?
+    assert cnt == 3u64
+    assert views[0u64].algorithm == .Sha512
+    assert views[1u64].algorithm == .Sha256 && views[1u64].has_options()
+    assert views[2u64].algorithm == .Sha1
+
+    let hex_buf: [u8; 128] = [0u8; 128]
+    let hlen: u64 = views[0u64].to_hex_into(sri, mut hex_buf)?
+    assert hlen == 128u64
+
+    let canon: [u8; 256] = [0u8; 256]
+    let clen: u64 = format_views_into(views[0u64..cnt], sri, mut canon)?
+    assert clen > 100u64
+
+    // Error paths must also allocate zero heap bytes
+    assert (try parse_hash_view("md5-deadbeef")).is_err()
+    assert (try parse_hash_view("sha256")).is_err()
+    assert (try pick_algorithm_bytes("")).is_err()
+    cnt + hlen + clen
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_check_bytes_all_algs() -> u64 fails { SsriError } {
+    let payload: [u8] = "hello world"
+    let s512: [u8] = "sha512-MJ7MSJwS1utMxA9QyQLytNDtd+5RGnx6m808qG1M2G+YndNbxf9JlnDaNCVbRbDP2DDoH2Bdz33FVC6TrpzXbw=="
+    let s384: [u8] = "sha384-/b2OdaZ/KfcBpOBAOF4uI5hjA+oQI5IRr5B/y7g1eLPkF8txzmRu/QgZ3YwIjeG9"
+    let s256: [u8] = "sha256-uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek="
+    let s1: [u8] = "sha1-Kq5sNclPz7QV2+lfQIuc6R7oRu0="
+    let sxx: [u8; 64] = [0u8; 64]
+    let xxlen: u64 = from_data_into(.Xxh3, payload, mut sxx)?
+
+    assert check_bytes(s512, payload)? == .Sha512
+    assert check_bytes(s384, payload)? == .Sha384
+    assert check_bytes(s256, payload)? == .Sha256
+    assert check_bytes(s1, payload)? == .Sha1
+    assert check_bytes(sxx[0u64..xxlen], payload)? == .Xxh3
+
+    // Tampered payload fails with zero heap allocs
+    assert (try check_bytes(s512, "hello worlD")).is_err()
+    assert (try check_bytes(s256, "hello worlD")).is_err()
+    assert (try check_bytes(sxx[0u64..xxlen], "hello worlD")).is_err()
+
+    // W3C lenient verification zero-alloc
+    let w3c: [u8] = "md5-abc sha256-uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek=?ct=text/plain"
+    assert check_bytes_w3c(w3c, payload)? == .Sha256
+    xxlen
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_generate_and_hex() -> u64 fails { SsriError } {
+    let out: [u8; 320] = [0u8; 320]
+    let n1: u64 = from_data_into(.Sha512, "hello world", mut out)?
+    let n2: u64 = from_data_multi_into(ALG_BIT_SHA512 | ALG_BIT_SHA384 | ALG_BIT_SHA256, "hello world", mut out)?
+    assert check_bytes(out[0u64..n2], "hello world")? == .Sha512
+
+    let tiny_dst: [u8; 64] = [0u8; 64]
+    let small_res: Result<(Algorithm, u64), SsriError> = try sri_to_hex_into(out[0u64..n2], mut tiny_dst)
+    assert small_res == .Err(.BufferTooSmall { needed: 128u64, available: 64u64 })
+
+    let hex_dst: [u8; 128] = [0u8; 128]
+    let (alg2, hlen2) = sri_to_hex_into(out[0u64..n2], mut hex_dst)?
+    assert alg2 == .Sha512 && hlen2 == 128u64
+
+    let roundtrip: [u8; 128] = [0u8; 128]
+    let rlen: u64 = from_hex_into(hex_dst[0u64..hlen2], .Sha512, mut roundtrip)?
+    assert rlen == n1
+    n1 + n2 + rlen
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_streaming_opts_and_checker() -> u64 fails { SsriError } {
+    let opts: IntegrityOpts = IntegrityOpts.new()
+        .algorithm(.Sha512)
+        .algorithm(.Sha256)
+        .algorithm(.Xxh3)
+    opts.input("hello ")
+    opts.input("world")
+
+    let sri_buf: [u8; 256] = [0u8; 256]
+    let slen: u64 = opts.finish_into(mut sri_buf)?
+    let sri: [u8] = sri_buf[0u64..slen]
+
+    let wipe_buf: [u8; 256] = [0u8; 256]
+    let wlen: u64 = IntegrityOpts.new()
+        .algorithm(.Sha512)
+        .algorithm(.Sha256)
+        .algorithm(.Xxh3)
+        .chain("hello ")
+        .chain("world")
+        .finish_into_wipe(mut wipe_buf)?
+    assert wlen == slen && std.bytes.eq(wipe_buf[0u64..wlen], sri)
+
+    let sc: StreamChecker = StreamChecker.new(sri)?
+    assert sc.algorithm() == .Sha512
+    sc.input("hel")
+    sc.input("lo wo")
+    sc.input("rld")
+    assert sc.finish(sri)? == .Sha512
+    slen
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_canonicalize_and_matches() -> u64 fails { SsriError } {
+    let a: [u8] = "sha256-uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek= sha512-MJ7MSJwS1utMxA9QyQLytNDtd+5RGnx6m808qG1M2G+YndNbxf9JlnDaNCVbRbDP2DDoH2Bdz33FVC6TrpzXbw=="
+    let b: [u8] = "sha256-uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek="
+    let canon: [u8; 256] = [0u8; 256]
+    let n: u64 = canonicalize_into(a, mut canon)?
+    assert matches_bytes(canon[0u64..n], b)? == .Some(.Sha256)
+    assert matches_bytes(b, canon[0u64..n])? == .None
+    n
+}
+
+test "budget_zero_alloc_parse_and_iter" {
+    assert proof_zero_alloc_parse_and_iter()? > 200u64
+}
+
+test "budget_zero_alloc_check_bytes_all_algs" {
+    assert proof_zero_alloc_check_bytes_all_algs()? == 29u64
+}
+
+test "budget_zero_alloc_generate_and_hex" {
+    assert proof_zero_alloc_generate_and_hex()? > 300u64
+}
+
+test "budget_zero_alloc_streaming_opts_and_checker" {
+    assert proof_zero_alloc_streaming_opts_and_checker()? > 150u64
+}
+
+test "budget_zero_alloc_canonicalize_and_matches" {
+    assert proof_zero_alloc_canonicalize_and_matches()? > 140u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property Tests
+// ---------------------------------------------------------------------------
+
+priv fn tape_alg(mut t: std.Tape) -> Algorithm {
+    match t.pick(5u64) {
+        0u64 => .Sha512,
+        1u64 => .Sha384,
+        2u64 => .Sha256,
+        3u64 => .Sha1,
+        _ => .Xxh3,
+    }
+}
+
+priv fn tape_payload(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let len: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "property_from_data_always_passes_check" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alg: Algorithm = tape_alg(mut t)
+    let payload: Vec<u8> = tape_payload(mut t, 320u64)
+    let data: [u8] = payload.view_of()
+
+    // Owned API roundtrip
+    let sri: Integrity = Integrity.from_data_with(data, alg)
+    assert sri.pick_algorithm() == .Some(alg)
+    assert sri.check(data)? == alg
+    assert Integrity.parse(sri.to_string())? == sri
+
+    // Zero-alloc API roundtrip
+    let buf: [u8; 128] = [0u8; 128]
+    let n: u64 = from_data_into(alg, data, mut buf)?
+    assert std.bytes.eq(buf[0u64..n], sri.to_string())
+    assert check_bytes(buf[0u64..n], data)? == alg
+}
+
+test "property_one_bit_flip_always_fails_check" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alg: Algorithm = tape_alg(mut t)
+    let len: u64 = 1u64 + t.pick(300u64)
+    let payload: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        payload.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+
+    let sri_buf: [u8; 128] = [0u8; 128]
+    let slen: u64 = from_data_into(alg, payload.view_of(), mut sri_buf)?
+    assert check_bytes(sri_buf[0u64..slen], payload.view_of())? == alg
+
+    // Flip exactly one random bit in payload -> verification MUST fail
+    let flip_idx: u64 = t.pick(len)
+    let flip_bit: u8 = 1u8 << t.pick(8u64).to_u8()
+    payload[flip_idx] = payload[flip_idx] ^ flip_bit
+    assert (try check_bytes(sri_buf[0u64..slen], payload.view_of())).is_err()
+}
+
+test "property_streaming_equals_oneshot_all_algorithms" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let payload: Vec<u8> = tape_payload(mut t, 1400u64)
+    let data: [u8] = payload.view_of()
+    let n: u64 = data.len()
+
+    let mask: u8 = ALG_BIT_SHA512 | ALG_BIT_SHA384 | ALG_BIT_SHA256 | ALG_BIT_SHA1 | ALG_BIT_XXH3
+    let oneshot: [u8; 320] = [0u8; 320]
+    let olen: u64 = from_data_multi_into(mask, data, mut oneshot)?
+
+    let opts: IntegrityOpts = IntegrityOpts.new()
+        .algorithm(.Sha512)
+        .algorithm(.Sha384)
+        .algorithm(.Sha256)
+        .algorithm(.Sha1)
+        .algorithm(.Xxh3)
+    let sc: StreamChecker = StreamChecker.new(oneshot[0u64..olen])?
+
+    // Feed in random chunk splits
+    let pos: u64 = 0u64
+    while pos < n {
+        let step: u64 = 1u64 + t.pick(180u64)
+        let next_pos: u64 = if pos + step > n { n } else { pos + step }
+        opts.input(data[pos..next_pos])
+        sc.input(data[pos..next_pos])
+        pos = next_pos
+    }
+
+    let streamed: [u8; 320] = [0u8; 320]
+    let slen: u64 = opts.finish_into(mut streamed)?
+    assert slen == olen
+    assert std.bytes.eq(streamed[0u64..slen], oneshot[0u64..olen])
+    assert sc.finish(oneshot[0u64..olen])? == .Sha512
+}
+
+test "property_from_hex_to_hex_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alg: Algorithm = tape_alg(mut t)
+    let dlen: u64 = alg.digest_len()
+    let raw: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < dlen {
+        raw[i] = t.pick(256u64).to_u8()
+        i += 1u64
+    }
+    let hex_buf: [u8; 128] = [0u8; 128]
+    let hlen: u64 = encode_hex_lower_into(raw[0u64..dlen], mut hex_buf)?
+    let sri: Integrity = Integrity.from_hex_bytes(hex_buf[0u64..hlen], alg)?
+    let (got_alg, got_hex) = sri.to_hex()?
+    assert got_alg == alg
+    assert std.bytes.eq(got_hex, hex_buf[0u64..hlen])
+}
+
+test "property_parse_canonicalize_idempotent" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = 1u64 + t.pick(5u64)
+    let s: str = ""
+    let i: u64 = 0u64
+    while i < count {
+        if i > 0u64 {
+            s.push("  ")
+        }
+        let alg: Algorithm = tape_alg(mut t)
+        s.push(alg.as_str())
+        s.push("-dGVzdA==")
+        i += 1u64
+    }
+    let c1: [u8; 256] = [0u8; 256]
+    let n1: u64 = canonicalize_into(s, mut c1)?
+    let c2: [u8; 256] = [0u8; 256]
+    let n2: u64 = canonicalize_into(c1[0u64..n1], mut c2)?
+    assert n1 == n2 && std.bytes.eq(c1[0u64..n1], c2[0u64..n2])
+    assert Integrity.parse(s)?.to_string() == std.text.from_utf8_slice(c1[0u64..n1])?
+}
+
+test "property_concat_ordering_and_matches" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let a1: Algorithm = tape_alg(mut t)
+    let a2: Algorithm = tape_alg(mut t)
+    let p1: Vec<u8> = tape_payload(mut t, 48u64)
+    let p2: Vec<u8> = tape_payload(mut t, 48u64)
+
+    let s1: Integrity = Integrity.from_data_with(p1.view_of(), a1)
+    let s2: Integrity = Integrity.from_data_with(p2.view_of(), a2)
+    let joined: Integrity = s1.concat(s2)
+    let expected_strongest: Algorithm = if a1 < a2 { a1 } else { a2 }
+    assert joined.pick_algorithm() == .Some(expected_strongest)
+    assert joined.matches(s1) == .Some(a1)
+    assert joined.matches(s2) == .Some(a2)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Suites
+// ---------------------------------------------------------------------------
+
+test "fuzz_arbitrary_bytes_parse_and_check_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(96u64)
+    let raw: Vec<u8> = Vec.with_capacity(len)
+    let alphabet: [u8; 26] = [
+        0x73u8, 0x68u8, 0x61u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8,
+        0x36u8, 0x38u8, 0x78u8, 0x2Du8, 0x3Fu8, 0x3Du8, 0x2Bu8, 0x2Fu8,
+        0x20u8, 0x09u8, 0x0Au8, 0x41u8, 0x5Au8, 0x63u8, 0x74u8, 0x00u8,
+        0xC2u8, 0xFFu8,
+    ]
+    let i: u64 = 0u64
+    while i < len {
+        let b: u8 = if t.pick(4u64) == 0u64 {
+            t.pick(256u64).to_u8()
+        } else {
+            alphabet[t.pick(26u64)]
+        }
+        raw.push(b)
+        i += 1u64
+    }
+    let sl: [u8] = raw.view_of()
+    let _ = try parse_hash_view(sl)
+    let _ = try pick_algorithm_bytes(sl)
+    let _ = try check_bytes(sl, "probe")
+    let _ = try check_bytes_w3c(sl, "probe")
+    let out: [u8; 128] = [0u8; 128]
+    let _ = try canonicalize_into(sl, mut out)
+    let _ = try sri_to_hex_into(sl, mut out)
+    let _ = try Integrity.parse_bytes(sl)
+    assert sl.len() == len
+}
+
+test "fuzz_mutated_valid_sri_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alg: Algorithm = tape_alg(mut t)
+    let buf: [u8; 128] = [0u8; 128]
+    let n: u64 = from_data_into(alg, "fuzz-payload-sample", mut buf)?
+    assert n > 10u64
+
+    let idx: u64 = t.pick(n)
+    buf[idx] = t.pick(256u64).to_u8()
+    let cut: u64 = t.pick(n + 1u64)
+    let mut_slice: [u8] = buf[0u64..cut]
+
+    let _ = try parse_hash_view(mut_slice)
+    let _ = try check_bytes(mut_slice, "fuzz-payload-sample")
+    let _ = try check_bytes_w3c(mut_slice, "fuzz-payload-sample")
+    let hex_buf: [u8; 128] = [0u8; 128]
+    let _ = try sri_to_hex_into(mut_slice, mut hex_buf)
+    assert cut <= n
+}
+
+test "fuzz_hex_decode_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(132u64)
+    let raw: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        raw.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let out: [u8; 128] = [0u8; 128]
+    let _ = try decode_hex_bytes_into(raw.view_of(), mut out)
+    let _ = try from_hex_into(raw.view_of(), .Sha256, mut out)
+    let _ = try Integrity.from_hex_bytes(raw.view_of(), .Sha256)
+    assert raw.len() == len
+}

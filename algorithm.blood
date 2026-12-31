@@ -1,0 +1,295 @@
+/// Core SRI `Algorithm` taxonomy, strength ordering, specification constants,
+/// and zero-allocation error type (`SsriError`) for `ssri_integrity`.
+///
+/// Full semantic parity with `ssri 9.2.0` (`zkat/ssri-rs`, Apache-2.0):
+/// - Five algorithms in exact strength priority order:
+///   `Sha512 < Sha384 < Sha256 < Sha1 < Xxh3` (sorting ascending places the
+///   strongest algorithm first, matching `pick_algorithm()`).
+/// - Strict lowercase parsing (`"sha512"`, `"sha384"`, `"sha256"`, `"sha1"`,
+///   `"xxh3"`), exact digest/base64/hex lengths, and bitmask helpers for
+///   zero-allocation multi-algorithm generation.
+namespace ssri_integrity
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Bitmask bit for `Algorithm.Sha512`.
+pub const ALG_BIT_SHA512: u8 = 1u8
+
+/// Bitmask bit for `Algorithm.Sha384`.
+pub const ALG_BIT_SHA384: u8 = 2u8
+
+/// Bitmask bit for `Algorithm.Sha256`.
+pub const ALG_BIT_SHA256: u8 = 4u8
+
+/// Bitmask bit for `Algorithm.Sha1`.
+pub const ALG_BIT_SHA1: u8 = 8u8
+
+/// Bitmask bit for `Algorithm.Xxh3`.
+pub const ALG_BIT_XXH3: u8 = 16u8
+
+/// Maximum raw digest byte length across all supported algorithms (SHA-512 = 64 B).
+pub const MAX_DIGEST_BYTES: u64 = 64u64
+
+/// Maximum standard padded Base64 digest length across all supported algorithms (SHA-512 = 88 B).
+pub const MAX_BASE64_LEN: u64 = 88u64
+
+/// Maximum lowercase hexadecimal digest length across all supported algorithms (SHA-512 = 128 B).
+pub const MAX_HEX_LEN: u64 = 128u64
+
+/// Maximum formatted length of a single canonical `<alg>-<base64>` hash (`"sha512-"` + 88 = 95 B).
+pub const MAX_SINGLE_SRI_LEN: u64 = 95u64
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Error Taxonomy
+// ---------------------------------------------------------------------------
+
+/// Errors produced when parsing, encoding, decoding, or verifying Subresource Integrity values.
+///
+/// Every variant is `Copy` and carries zero heap allocations.
+@derive(Copy, Eq, std.Hash, Show)
+pub enum SsriError {
+    /// Failed to parse an SRI string or hash token at byte offset `at`.
+    ParseIntegrityError { at: u64 },
+    /// Input data did not match any digest of the strongest algorithm in the SRI.
+    IntegrityCheckError,
+    /// Failed to decode hexadecimal digest input at byte offset `at`.
+    HexDecodeError { at: u64 },
+    /// Failed to decode standard RFC 4648 Base64 digest input at byte offset `at`.
+    Base64DecodeError { at: u64 },
+    /// Operation required at least one hash entry, but the `Integrity` was empty.
+    EmptyIntegrity,
+    /// Caller-supplied output buffer was smaller than the `needed` byte count.
+    BufferTooSmall { needed: u64, available: u64 },
+    /// Attempted to add an algorithm to [[IntegrityOpts]] after input was already fed.
+    AlreadyDisturbed,
+}
+
+// ---------------------------------------------------------------------------
+// Algorithm Enum & Strength Priority
+// ---------------------------------------------------------------------------
+
+/// Supported Subresource Integrity hash algorithms, ordered strongest-first.
+///
+/// Matches `ssri 9.2.0` (`Algorithm::Sha512 < Sha384 < Sha256 < Sha1 < Xxh3`):
+/// ascending sort places the strongest algorithm at index `0` for `pick_algorithm()`.
+///
+/// `Sha512`, `Sha384`, and `Sha256` are standardized by W3C SRI; `Sha1` and
+/// 128-bit `Xxh3` are first-class extensions matching `ssri 9.2.0`.
+@derive(Copy, Eq, Ord, std.Hash, Show)
+pub enum Algorithm {
+    Sha512,
+    Sha384,
+    Sha256,
+    Sha1,
+    Xxh3,
+}
+
+/// Canonical lowercase SRI algorithm name (`"sha512"`, `"sha384"`, `"sha256"`, `"sha1"`, `"xxh3"`).
+@inline(always)
+pub fn Algorithm.as_str(alg: Algorithm) -> str {
+    match alg {
+        .Sha512 => "sha512",
+        .Sha384 => "sha384",
+        .Sha256 => "sha256",
+        .Sha1 => "sha1",
+        .Xxh3 => "xxh3",
+    }
+}
+
+/// Byte length of the canonical lowercase algorithm prefix (`6` for SHA-2, `4` for SHA-1/XXH3).
+@inline(always)
+pub fn Algorithm.name_len(alg: Algorithm) -> u64 {
+    match alg {
+        .Sha512 => 6u64,
+        .Sha384 => 6u64,
+        .Sha256 => 6u64,
+        .Sha1 => 4u64,
+        .Xxh3 => 4u64,
+    }
+}
+
+/// Zero-based strength rank (`0` = `Sha512` strongest .. `4` = `Xxh3` weakest).
+@inline(always)
+pub fn Algorithm.rank(alg: Algorithm) -> u8 {
+    match alg {
+        .Sha512 => 0u8,
+        .Sha384 => 1u8,
+        .Sha256 => 2u8,
+        .Sha1 => 3u8,
+        .Xxh3 => 4u8,
+    }
+}
+
+/// Bitmask flag corresponding to `alg` (`ALG_BIT_*`).
+@inline(always)
+pub fn Algorithm.bit_mask(alg: Algorithm) -> u8 {
+    match alg {
+        .Sha512 => ALG_BIT_SHA512,
+        .Sha384 => ALG_BIT_SHA384,
+        .Sha256 => ALG_BIT_SHA256,
+        .Sha1 => ALG_BIT_SHA1,
+        .Xxh3 => ALG_BIT_XXH3,
+    }
+}
+
+/// Raw binary digest length in bytes (`64`, `48`, `32`, `20`, or `16`).
+@inline(always)
+pub fn Algorithm.digest_len(alg: Algorithm) -> u64 {
+    match alg {
+        .Sha512 => 64u64,
+        .Sha384 => 48u64,
+        .Sha256 => 32u64,
+        .Sha1 => 20u64,
+        .Xxh3 => 16u64,
+    }
+}
+
+/// Standard padded RFC 4648 Base64 digest length in bytes (`88`, `64`, `44`, `28`, or `24`).
+@inline(always)
+pub fn Algorithm.base64_len(alg: Algorithm) -> u64 {
+    match alg {
+        .Sha512 => 88u64,
+        .Sha384 => 64u64,
+        .Sha256 => 44u64,
+        .Sha1 => 28u64,
+        .Xxh3 => 24u64,
+    }
+}
+
+/// Lowercase hexadecimal digest length in bytes (`128`, `96`, `64`, `40`, or `32`).
+@inline(always)
+pub fn Algorithm.hex_len(alg: Algorithm) -> u64 {
+    alg.digest_len() * 2u64
+}
+
+/// Total formatted length of `<alg>-<base64>` for a canonical digest.
+@inline(always)
+pub fn Algorithm.sri_len(alg: Algorithm) -> u64 {
+    alg.name_len() + 1u64 + alg.base64_len()
+}
+
+/// Whether `alg` is a W3C Subresource Integrity cryptographic hash algorithm (`sha256`/`sha384`/`sha512`).
+@inline(always)
+pub fn Algorithm.is_w3c_standard(alg: Algorithm) -> bool {
+    match alg {
+        .Sha512 => true,
+        .Sha384 => true,
+        .Sha256 => true,
+        .Sha1 => false,
+        .Xxh3 => false,
+    }
+}
+
+/// Convert a zero-based strength rank (`0..=4`) back into an [[Algorithm]].
+@inline(always)
+pub fn Algorithm.from_rank(rank: u8) -> Option<Algorithm> {
+    match rank {
+        0u8 => .Some(.Sha512),
+        1u8 => .Some(.Sha384),
+        2u8 => .Some(.Sha256),
+        3u8 => .Some(.Sha1),
+        4u8 => .Some(.Xxh3),
+        _ => .None,
+    }
+}
+
+/// Parse a strict lowercase SRI algorithm name from `input[start..end]` with zero allocations.
+@inline
+pub fn parse_algorithm_range(input: [u8], start: u64, end: u64) -> Algorithm fails { SsriError } {
+    let n: u64 = end - start
+    if n == 6u64 {
+        // Must start with "sha" (0x73, 0x68, 0x61)
+        if input[start] == 0x73u8 && input[start + 1u64] == 0x68u8 && input[start + 2u64] == 0x61u8 {
+            let d0: u8 = input[start + 3u64]
+            let d1: u8 = input[start + 4u64]
+            let d2: u8 = input[start + 5u64]
+            if d0 == 0x32u8 && d1 == 0x35u8 && d2 == 0x36u8 {
+                return .Sha256
+            }
+            if d0 == 0x33u8 && d1 == 0x38u8 && d2 == 0x34u8 {
+                return .Sha384
+            }
+            if d0 == 0x35u8 && d1 == 0x31u8 && d2 == 0x32u8 {
+                return .Sha512
+            }
+        }
+        fail .ParseIntegrityError { at: start }
+    }
+    if n == 4u64 {
+        let b0: u8 = input[start]
+        let b1: u8 = input[start + 1u64]
+        let b2: u8 = input[start + 2u64]
+        let b3: u8 = input[start + 3u64]
+        if b0 == 0x73u8 && b1 == 0x68u8 && b2 == 0x61u8 && b3 == 0x31u8 {
+            return .Sha1
+        }
+        if b0 == 0x78u8 && b1 == 0x78u8 && b2 == 0x68u8 && b3 == 0x33u8 {
+            return .Xxh3
+        }
+        fail .ParseIntegrityError { at: start }
+    }
+    fail .ParseIntegrityError { at: start }
+}
+
+/// Parse an [[Algorithm]] from raw bytes (strict lowercase, zero allocations).
+@inline
+pub fn parse_algorithm_bytes(input: [u8]) -> Algorithm fails { SsriError } {
+    parse_algorithm_range(input, 0u64, input.len())?
+}
+
+/// Parse an [[Algorithm]] from a string (strict lowercase, zero allocations).
+@inline
+pub fn Algorithm.parse(s: str) -> Algorithm fails { SsriError } {
+    let raw: [u8] = s
+    parse_algorithm_range(raw, 0u64, raw.len())?
+}
+
+/// Write the canonical lowercase algorithm name directly into `out[pos..]`, returning new offset.
+@inline(always)
+priv fn write_alg_prefix(alg: Algorithm, mut out: [u8], pos: u64) -> u64 {
+    match alg {
+        .Sha512 => {
+            out[pos] = 0x73u8
+            out[pos + 1u64] = 0x68u8
+            out[pos + 2u64] = 0x61u8
+            out[pos + 3u64] = 0x35u8
+            out[pos + 4u64] = 0x31u8
+            out[pos + 5u64] = 0x32u8
+            pos + 6u64
+        },
+        .Sha384 => {
+            out[pos] = 0x73u8
+            out[pos + 1u64] = 0x68u8
+            out[pos + 2u64] = 0x61u8
+            out[pos + 3u64] = 0x33u8
+            out[pos + 4u64] = 0x38u8
+            out[pos + 5u64] = 0x34u8
+            pos + 6u64
+        },
+        .Sha256 => {
+            out[pos] = 0x73u8
+            out[pos + 1u64] = 0x68u8
+            out[pos + 2u64] = 0x61u8
+            out[pos + 3u64] = 0x32u8
+            out[pos + 4u64] = 0x35u8
+            out[pos + 5u64] = 0x36u8
+            pos + 6u64
+        },
+        .Sha1 => {
+            out[pos] = 0x73u8
+            out[pos + 1u64] = 0x68u8
+            out[pos + 2u64] = 0x61u8
+            out[pos + 3u64] = 0x31u8
+            pos + 4u64
+        },
+        .Xxh3 => {
+            out[pos] = 0x78u8
+            out[pos + 1u64] = 0x78u8
+            out[pos + 2u64] = 0x68u8
+            out[pos + 3u64] = 0x33u8
+            pos + 4u64
+        },
+    }
+}

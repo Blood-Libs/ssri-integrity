@@ -1,0 +1,565 @@
+/// Zero-allocation `HashView`, `IntegrityIter`, owned `Hash`, and single-hash
+/// digest/base64/hex codecs for `ssri_integrity`.
+///
+/// Matches `ssri 9.2.0` (`src/hash.rs`) semantics:
+/// - `HashView` / `Hash.parse` trims leading/trailing whitespace (ASCII & Unicode),
+///   splits on `'-'`, parses the algorithm strictly, and captures the digest segment
+///   up to the next `'-'` (or end of token).
+/// - `HashView` additionally records `b64_end` (splitting optional W3C `?options`
+///   suffixes without allocating) while `digest_slice` preserves the exact `ssri 9.2.0`
+///   digest field.
+/// - `Hash.cmp` compares solely by `algorithm` strength order (`Sha512 < Sha384 <
+///   Sha256 < Sha1 < Xxh3`), preserving relative order under stable sort.
+namespace ssri_integrity
+
+// ---------------------------------------------------------------------------
+// Whitespace Helpers (ASCII Fast-Path + Unicode `char::is_whitespace` Parity)
+// ---------------------------------------------------------------------------
+
+/// Return the UTF-8 byte width of whitespace starting at `b[pos]` (within `b[..end]`),
+/// or `0` if `b[pos]` is not whitespace. Matches Rust `str::split_whitespace` / `trim`.
+@inline
+priv fn ws_len_at(b: [u8], pos: u64, end: u64) -> u64 {
+    let c0: u8 = b[pos]
+    if c0 < 0x80u8 {
+        if c0 == 0x20u8 || (c0 >= 0x09u8 && c0 <= 0x0Du8) {
+            return 1u64
+        }
+        return 0u64
+    }
+    // 2-byte UTF-8 whitespace: U+0085 (C2 85) and U+00A0 (C2 A0)
+    if c0 == 0xC2u8 && pos + 1u64 < end {
+        let c1: u8 = b[pos + 1u64]
+        if c1 == 0x85u8 || c1 == 0xA0u8 {
+            return 2u64
+        }
+        return 0u64
+    }
+    // 3-byte UTF-8 whitespace: U+1680, U+2000..=U+200A, U+2028..=U+2029, U+202F, U+205F, U+3000
+    if pos + 2u64 < end {
+        let c1: u8 = b[pos + 1u64]
+        let c2: u8 = b[pos + 2u64]
+        if c0 == 0xE1u8 && c1 == 0x9Au8 && c2 == 0x80u8 {
+            return 3u64
+        }
+        if c0 == 0xE2u8 {
+            if c1 == 0x80u8 && ((c2 >= 0x80u8 && c2 <= 0x8Au8) || c2 == 0xA8u8 || c2 == 0xA9u8 || c2 == 0xAFu8) {
+                return 3u64
+            }
+            if c1 == 0x81u8 && c2 == 0x9Fu8 {
+                return 3u64
+            }
+        }
+        if c0 == 0xE3u8 && c1 == 0x80u8 && c2 == 0x80u8 {
+            return 3u64
+        }
+    }
+    0u64
+}
+
+/// Trim leading and trailing whitespace from `b[start..end]`, returning `(new_start, new_end)`.
+@inline
+priv fn trim_ws_range(b: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s: u64 = start
+    while s < end {
+        let w: u64 = ws_len_at(b, s, end)
+        if w == 0u64 {
+            break
+        }
+        s += w
+    }
+    let e: u64 = end
+    while e > s {
+        let last: u8 = b[e - 1u64]
+        if last < 0x80u8 {
+            if last == 0x20u8 || (last >= 0x09u8 && last <= 0x0Du8) {
+                e -= 1u64
+                continue
+            }
+            break
+        }
+        if e >= s + 2u64 && ws_len_at(b, e - 2u64, e) == 2u64 {
+            e -= 2u64
+            continue
+        }
+        if e >= s + 3u64 && ws_len_at(b, e - 3u64, e) == 3u64 {
+            e -= 3u64
+            continue
+        }
+        break
+    }
+    (s, e)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Hex & Digest Helpers
+// ---------------------------------------------------------------------------
+
+/// Encode raw bytes `raw` as lowercase hexadecimal directly into `out[0..raw.len()*2]`
+/// with zero heap allocations.
+@inline
+pub fn encode_hex_lower_into(raw: [u8], mut out: [u8]) -> u64 fails { SsriError } {
+    let need: u64 = raw.len() * 2u64
+    if out.len() < need {
+        fail .BufferTooSmall { needed: need, available: out.len() }
+    }
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        let v: u64 = raw[i].to_u64()
+        out[i * 2u64] = std.enc.hex_digit_lower(v >> 4u64)
+        out[(i * 2u64) + 1u64] = std.enc.hex_digit_lower(v & 15u64)
+        i += 1u64
+    }
+    need
+}
+
+/// Decode ASCII hexadecimal bytes (either case) directly into `out[0..hex.len()/2]`
+/// with zero heap allocations.
+pub fn decode_hex_bytes_into(hex: [u8], mut out: [u8]) -> u64 fails { SsriError } {
+    let n: u64 = hex.len()
+    if (n & 1u64) != 0u64 {
+        fail .HexDecodeError { at: n }
+    }
+    let half: u64 = n >> 1u64
+    if out.len() < half {
+        fail .BufferTooSmall { needed: half, available: out.len() }
+    }
+    let i: u64 = 0u64
+    while i < half {
+        let hi: u8 = std.enc.HEX_VALUES[hex[i * 2u64].to_u64()]
+        if hi >= 16u8 {
+            fail .HexDecodeError { at: i * 2u64 }
+        }
+        let lo: u8 = std.enc.HEX_VALUES[hex[(i * 2u64) + 1u64].to_u64()]
+        if lo >= 16u8 {
+            fail .HexDecodeError { at: (i * 2u64) + 1u64 }
+        }
+        out[i] = (hi << 4u8) | lo
+        i += 1u64
+    }
+    half
+}
+
+/// Compute the raw binary digest of `data` for `alg` directly into `out[0..alg.digest_len()]`
+/// with zero heap allocations.
+pub fn compute_digest_into(alg: Algorithm, data: [u8], mut out: [u8]) -> u64 fails { SsriError } {
+    let dlen: u64 = alg.digest_len()
+    if out.len() < dlen {
+        fail .BufferTooSmall { needed: dlen, available: out.len() }
+    }
+    match alg {
+        .Sha512 => std.crypto.sha512_into(data, mut out[0u64..64u64]),
+        .Sha384 => std.crypto.sha384_into(data, mut out[0u64..48u64]),
+        .Sha256 => std.crypto.sha256_into(data, mut out[0u64..32u64]),
+        .Sha1 => std.crypto.sha1_into(data, mut out[0u64..20u64]),
+        .Xxh3 => xxh3_128_be_into(data, mut out[0u64..16u64]),
+    }
+    dlen
+}
+
+/// Format `<alg>-<base64(raw_digest)>` directly into `out` with zero heap allocations.
+pub fn format_hash_into(alg: Algorithm, raw_digest: [u8], mut out: [u8]) -> u64 fails { SsriError } {
+    let b64_len: u64 = std.enc.base64_encoded_len(raw_digest.len(), .Standard)
+    let need: u64 = alg.name_len() + 1u64 + b64_len
+    if out.len() < need {
+        fail .BufferTooSmall { needed: need, available: out.len() }
+    }
+    let pos: u64 = write_alg_prefix(alg, mut out, 0u64)
+    out[pos] = 0x2Du8 // '-'
+    pos += 1u64
+    let written: u64 = std.enc.base64_encode_into(raw_digest, .Standard, mut out[pos..pos + b64_len])
+    pos + written
+}
+
+/// Compute `alg(data)` and format `<alg>-<base64>` directly into `out` with zero heap allocations.
+pub fn from_data_into(alg: Algorithm, data: [u8], mut out: [u8]) -> u64 fails { SsriError } {
+    let need: u64 = alg.sri_len()
+    if out.len() < need {
+        fail .BufferTooSmall { needed: need, available: out.len() }
+    }
+    let raw: [u8; 64] = [0u8; 64]
+    let dlen: u64 = compute_digest_into(alg, data, mut raw)?
+    let pos: u64 = write_alg_prefix(alg, mut out, 0u64)
+    out[pos] = 0x2Du8 // '-'
+    pos += 1u64
+    let b64_len: u64 = alg.base64_len()
+    let written: u64 = std.enc.base64_encode_into(raw[0u64..dlen], .Standard, mut out[pos..pos + b64_len])
+    pos + written
+}
+
+/// Decode `hex` and format `<alg>-<base64(decoded)>` directly into `out` with zero heap allocations.
+pub fn from_hex_into(hex: [u8], alg: Algorithm, mut out: [u8]) -> u64 fails { SsriError } {
+    let hlen: u64 = hex.len()
+    if (hlen & 1u64) != 0u64 {
+        fail .HexDecodeError { at: hlen }
+    }
+    let raw_len: u64 = hlen >> 1u64
+    if raw_len > 128u64 {
+        fail .BufferTooSmall { needed: raw_len, available: 128u64 }
+    }
+    let raw: [u8; 128] = [0u8; 128]
+    let decoded: u64 = decode_hex_bytes_into(hex, mut raw)?
+    format_hash_into(alg, raw[0u64..decoded], mut out)?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation `HashView` & `IntegrityIter`
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation slice view over a single parsed SRI hash token (`<alg>-<digest>`).
+///
+/// Offsets refer to the caller's source `[u8]` buffer:
+/// - `src[digest_start..digest_end]` matches `ssri 9.2.0`'s `Hash.digest` verbatim.
+/// - `src[digest_start..b64_end]` is the digest portion before any W3C `?options` suffix.
+/// - When `b64_end < digest_end`, `src[b64_end + 1..digest_end]` holds the `?options` text.
+@derive(Copy, Eq, std.Hash, Show)
+pub struct HashView {
+    pub algorithm: Algorithm
+    pub digest_start: u64
+    pub digest_end: u64
+    pub b64_end: u64
+}
+
+/// Return the full `ssri 9.2.0`-parity digest slice (`src[digest_start..digest_end]`).
+@inline(always)
+pub fn HashView.digest_slice(v: HashView, src: [u8]) -> [u8] {
+    src[v.digest_start..v.digest_end]
+}
+
+/// Return the pure Base64 digest slice prior to any `'?'` options suffix.
+@inline(always)
+pub fn HashView.base64_slice(v: HashView, src: [u8]) -> [u8] {
+    src[v.digest_start..v.b64_end]
+}
+
+/// Whether this hash token carries a W3C `?options` suffix.
+@inline(always)
+pub fn HashView.has_options(v: HashView) -> bool {
+    v.b64_end < v.digest_end
+}
+
+/// Return the W3C options slice after `'?'`, or an empty slice if no `'?'` was present.
+@inline(always)
+pub fn HashView.options_slice(v: HashView, src: [u8]) -> [u8] {
+    if v.b64_end < v.digest_end {
+        src[v.b64_end + 1u64..v.digest_end]
+    } else {
+        src[v.digest_end..v.digest_end]
+    }
+}
+
+/// Format `<alg>-<digest>` from `v` and `src` into `out` with zero heap allocations.
+@inline
+pub fn HashView.format_into(v: HashView, src: [u8], mut out: [u8]) -> u64 fails { SsriError } {
+    let dlen: u64 = v.digest_end - v.digest_start
+    let need: u64 = v.algorithm.name_len() + 1u64 + dlen
+    if out.len() < need {
+        fail .BufferTooSmall { needed: need, available: out.len() }
+    }
+    let pos: u64 = write_alg_prefix(v.algorithm, mut out, 0u64)
+    out[pos] = 0x2Du8 // '-'
+    pos += 1u64
+    let i: u64 = 0u64
+    while i < dlen {
+        out[pos + i] = src[v.digest_start + i]
+        i += 1u64
+    }
+    pos + dlen
+}
+
+/// Decode `v`'s Base64 digest (strict RFC 4648 Standard, matching `ssri 9.2.0` `to_hex`)
+/// and write lowercase hexadecimal into `out` with zero heap allocations.
+pub fn HashView.to_hex_into(v: HashView, src: [u8], mut out: [u8]) -> u64 fails { SsriError } {
+    let digest: [u8] = src[v.digest_start..v.digest_end]
+    let raw: [u8; 128] = [0u8; 128]
+    let r: Result<u64, std.Malformed> = try std.enc.base64_decode_into(digest, .Standard, mut raw)
+    match r {
+        .Ok(raw_len) => encode_hex_lower_into(raw[0u64..raw_len], mut out)?,
+        .Err(m) => fail .Base64DecodeError { at: v.digest_start + m.at },
+    }
+}
+
+/// Decode `v`'s Base64 portion (ignoring any W3C `?options` suffix) into lowercase hex.
+pub fn HashView.base64_to_hex_into(v: HashView, src: [u8], mut out: [u8]) -> u64 fails { SsriError } {
+    let b64: [u8] = src[v.digest_start..v.b64_end]
+    let raw: [u8; 128] = [0u8; 128]
+    let r: Result<u64, std.Malformed> = try std.enc.base64_decode_into(b64, .Standard, mut raw)
+    match r {
+        .Ok(raw_len) => encode_hex_lower_into(raw[0u64..raw_len], mut out)?,
+        .Err(m) => fail .Base64DecodeError { at: v.digest_start + m.at },
+    }
+}
+
+/// Validate that `v`'s Base64 digest decodes cleanly under RFC 4648 Standard and matches
+/// `v.algorithm.digest_len()` bytes (W3C SRI digest length check, zero allocations).
+pub fn HashView.is_valid_digest(v: HashView, src: [u8]) -> bool {
+    let b64: [u8] = src[v.digest_start..v.b64_end]
+    if b64.len() != v.algorithm.base64_len() {
+        return false
+    }
+    let raw: [u8; 64] = [0u8; 64]
+    let r: Result<u64, std.Malformed> = try std.enc.base64_decode_into(b64, .Standard, mut raw)
+    match r {
+        .Ok(decoded) => decoded == v.algorithm.digest_len(),
+        .Err(_) => false,
+    }
+}
+
+/// Parse a single SRI hash token inside `input[start..end]` with zero heap allocations.
+///
+/// Exact semantic parity with `ssri 9.2.0` `Hash::from_str`:
+/// trims whitespace, parses the algorithm before the first `'-'`, and captures the digest
+/// segment up to the next `'-'` (or end of token).
+pub fn parse_hash_view_range(input: [u8], start: u64, end: u64) -> HashView fails { SsriError } {
+    let (s, e) = trim_ws_range(input, start, end)
+    if s >= e {
+        fail .ParseIntegrityError { at: start }
+    }
+    // Find first '-' (0x2D)
+    let dash: u64 = s
+    while dash < e && input[dash] != 0x2Du8 {
+        dash += 1u64
+    }
+    if dash >= e {
+        fail .ParseIntegrityError { at: s }
+    }
+    let alg: Algorithm = parse_algorithm_range(input, s, dash)?
+    let d_start: u64 = dash + 1u64
+    // Match `ssri 9.2.0` `split('-')`: digest ends at the next '-' or end of token.
+    // Simultaneously locate the first '?' (0x3F) for zero-alloc W3C option slicing.
+    let d_end: u64 = d_start
+    let b64_end: u64 = e
+    let found_q: bool = false
+    while d_end < e {
+        let ch: u8 = input[d_end]
+        if ch == 0x2Du8 {
+            break
+        }
+        if !found_q && ch == 0x3Fu8 {
+            b64_end = d_end
+            found_q = true
+        }
+        d_end += 1u64
+    }
+    if !found_q {
+        b64_end = d_end
+    }
+    HashView {
+        algorithm: alg,
+        digest_start: d_start,
+        digest_end: d_end,
+        b64_end: b64_end,
+    }
+}
+
+/// Parse a single SRI hash token from a byte slice with zero heap allocations.
+@inline
+pub fn parse_hash_view(input: [u8]) -> HashView fails { SsriError } {
+    parse_hash_view_range(input, 0u64, input.len())?
+}
+
+/// Zero-allocation iterator over whitespace-separated SRI hash tokens in a `[u8]` buffer.
+@derive(Copy)
+pub struct IntegrityIter {
+    priv pos: u64
+    priv end: u64
+}
+
+/// Create a zero-allocation token iterator over `input[0..input.len()]`.
+@inline(always)
+pub fn IntegrityIter.new(input: [u8]) -> IntegrityIter {
+    IntegrityIter { pos: 0u64, end: input.len() }
+}
+
+/// Create a zero-allocation token iterator over `input[start..end]`.
+@inline(always)
+pub fn IntegrityIter.range(start: u64, end: u64) -> IntegrityIter {
+    IntegrityIter { pos: start, end: end }
+}
+
+/// Advance to the next raw whitespace-delimited token span `(tok_start, tok_end)`.
+@inline
+priv fn IntegrityIter.next_token_span(mut it: IntegrityIter, input: [u8]) -> Option<(u64, u64)> {
+    while it.pos < it.end {
+        let w: u64 = ws_len_at(input, it.pos, it.end)
+        if w == 0u64 {
+            break
+        }
+        it.pos += w
+    }
+    if it.pos >= it.end {
+        return .None
+    }
+    let tok_start: u64 = it.pos
+    while it.pos < it.end {
+        let w: u64 = ws_len_at(input, it.pos, it.end)
+        if w > 0u64 {
+            break
+        }
+        it.pos += 1u64
+    }
+    .Some((tok_start, it.pos))
+}
+
+/// Parse and yield the next [[HashView]] (`ssri 9.2.0` strict token mode: fails on any invalid token).
+@inline
+pub fn IntegrityIter.next_view(mut it: IntegrityIter, input: [u8]) -> Option<HashView> fails { SsriError } {
+    match it.next_token_span(input) {
+        .None => .None,
+        .Some((ts, te)) => .Some(parse_hash_view_range(input, ts, te)?),
+    }
+}
+
+/// Parse and yield the next valid [[HashView]] in lenient W3C SRI §3.1 mode,
+/// silently skipping unknown algorithms or malformed tokens.
+pub fn IntegrityIter.next_w3c(mut it: IntegrityIter, input: [u8]) -> Option<HashView> {
+    while true {
+        match it.next_token_span(input) {
+            .None => return .None,
+            .Some((ts, te)) => {
+                let parsed: Result<HashView, SsriError> = try parse_hash_view_range(input, ts, te)
+                if parsed is .Ok(hv) {
+                    return .Some(hv)
+                }
+            },
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Owned `Hash`
+// ---------------------------------------------------------------------------
+
+/// Owned representation of a single SRI algorithm/digest pair (`<algorithm>-<digest>`).
+@derive(Eq, std.Hash, Show)
+pub struct Hash {
+    pub algorithm: Algorithm
+    pub digest: str
+}
+
+/// Construct a [[Hash]] from an [[Algorithm]] and digest string.
+@inline(always)
+pub fn Hash.new(algorithm: Algorithm, digest: str) -> Hash {
+    Hash { algorithm: algorithm, digest: digest.clone() }
+}
+
+/// Deep-duplicate a [[Hash]].
+@inline(always)
+pub fn Hash.duplicate(h: Hash) -> Hash {
+    Hash { algorithm: h.algorithm, digest: h.digest.clone() }
+}
+
+/// Compare two hashes by algorithm strength only (`ssri 9.2.0` `Ord for Hash` parity).
+@inline(always)
+pub fn Hash.cmp(a: Hash, b: Hash) -> Ordering {
+    a.algorithm.cmp(b.algorithm)
+}
+
+/// Convert a zero-alloc [[HashView]] into an owned [[Hash]].
+pub fn HashView.to_hash(v: HashView, src: [u8]) -> Hash fails { SsriError } {
+    let slice: [u8] = src[v.digest_start..v.digest_end]
+    let r: Result<str, std.Malformed> = try std.text.from_utf8_slice(slice)
+    match r {
+        .Ok(s) => Hash { algorithm: v.algorithm, digest: s },
+        .Err(_) => fail .ParseIntegrityError { at: v.digest_start },
+    }
+}
+
+/// Parse an owned [[Hash]] from a byte slice (exact parity with `ssri 9.2.0`).
+pub fn Hash.parse_bytes(input: [u8]) -> Hash fails { SsriError } {
+    let hv: HashView = parse_hash_view(input)?
+    hv.to_hash(input)?
+}
+
+/// Parse an owned [[Hash]] from a string (exact parity with `ssri 9.2.0`).
+pub fn Hash.parse(s: str) -> Hash fails { SsriError } {
+    let raw: [u8] = s
+    Hash.parse_bytes(raw)?
+}
+
+/// Return the Base64 digest portion of `h` before any W3C `'?'` options suffix.
+pub fn Hash.base64_digest(h: Hash) -> str {
+    let raw: [u8] = h.digest
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        if raw[i] == 0x3Fu8 {
+            return std.text.from_utf8_slice(raw[0u64..i]) ?? h.digest.clone()
+        }
+        i += 1u64
+    }
+    h.digest.clone()
+}
+
+/// Return the optional W3C options string following `'?'`, if present.
+pub fn Hash.options(h: Hash) -> Option<str> {
+    let raw: [u8] = h.digest
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        if raw[i] == 0x3Fu8 {
+            let opt: str = std.text.from_utf8_slice(raw[i + 1u64..n]) ?? ""
+            return .Some(opt)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Format `h` as `<algorithm>-<digest>` into `out` with zero heap allocations.
+pub fn Hash.format_into(h: Hash, mut out: [u8]) -> u64 fails { SsriError } {
+    let d: [u8] = h.digest
+    let need: u64 = h.algorithm.name_len() + 1u64 + d.len()
+    if out.len() < need {
+        fail .BufferTooSmall { needed: need, available: out.len() }
+    }
+    let pos: u64 = write_alg_prefix(h.algorithm, mut out, 0u64)
+    out[pos] = 0x2Du8 // '-'
+    pos += 1u64
+    let i: u64 = 0u64
+    while i < d.len() {
+        out[pos + i] = d[i]
+        i += 1u64
+    }
+    pos + d.len()
+}
+
+/// Format `h` as an owned `"<algorithm>-<digest>"` string.
+pub fn Hash.to_string(h: Hash) -> str {
+    let out: str = ""
+    out.push(h.algorithm.as_str())
+    out.push("-")
+    out.push(h.digest)
+    out
+}
+
+/// Decode `h.digest` from RFC 4648 Standard Base64 into lowercase hex inside `out` (zero allocs).
+pub fn Hash.to_hex_into(h: Hash, mut out: [u8]) -> u64 fails { SsriError } {
+    let d: [u8] = h.digest
+    let raw: [u8; 128] = [0u8; 128]
+    let r: Result<u64, std.Malformed> = try std.enc.base64_decode_into(d, .Standard, mut raw)
+    match r {
+        .Ok(raw_len) => encode_hex_lower_into(raw[0u64..raw_len], mut out)?,
+        .Err(m) => fail .Base64DecodeError { at: m.at },
+    }
+}
+
+/// Decode `h.digest` from RFC 4648 Standard Base64 into an owned lowercase hex string.
+pub fn Hash.to_hex(h: Hash) -> str fails { SsriError } {
+    let hex_buf: [u8; 256] = [0u8; 256]
+    let n: u64 = h.to_hex_into(mut hex_buf)?
+    std.text.from_utf8_slice(hex_buf[0u64..n]) ?? ""
+}
+
+/// Constant-time equality comparison of two [[Hash]] values (`algorithm` + `std.crypto.ct_eq` on digest).
+@inline
+pub fn Hash.ct_eq(a: Hash, b: Hash) -> bool {
+    if a.algorithm != b.algorithm {
+        return false
+    }
+    let da: [u8] = a.digest
+    let db: [u8] = b.digest
+    std.crypto.ct_eq(da, db)
+}
