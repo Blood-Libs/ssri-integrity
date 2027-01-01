@@ -1,0 +1,26 @@
+# ssri-integrity (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep W3C Subresource Integrity parser, multi-hash & verifier: SHA-512/384/256/1 + pure XXH3-128, constant-time ct_eq, streaming IntegrityChecker, @budget(max_heap_allocs: 0) & 100% ssri 9.2.0 parity
+
+- Version: v0.1.0
+- Package name: ssri_integrity
+- Install: `blood pkg add github:Blood-Libs/ssri-integrity@v0.1.0 --name ssri_integrity`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Systems, Binaries & Infra
+- Repository: https://github.com/Blood-Libs/ssri-integrity
+- Docs: https://blood-libs.github.io/ssri-integrity/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.887 ms vs Rust 1.135 ms (1.28x Rust/Blood)
+- WASM32: Blood 1.259 ms vs Rust 2.265 ms
+- Native ELF: Blood 274.1 KiB vs Rust 389.2 KiB (-30%)
+- Peak RSS: Blood 1872 KiB vs Rust 2488 KiB (-25%)
+
+## Modules (5 source files, 3970 LOC, 21 pub fn)
+- `algorithm.blood` (295 LOC, 2 pub fn, 11 pub types)
+- `hash.blood` (565 LOC, 8 pub fn, 3 pub types)
+- `integrity.blood` (808 LOC, 8 pub fn, 1 pub types)
+- `opts_checker.blood` (536 LOC, 1 pub fn, 3 pub types)
+- `xxh3.blood` (559 LOC, 2 pub fn, 1 pub types)
