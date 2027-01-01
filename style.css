@@ -1195,3 +1195,225 @@ details.module-row[open] summary {
     gap: 0.45rem;
   }
 }
+
+/* blood-libs:sponsor:start */
+/* Blood-Libs · Sponsor & Maintainer (Nerd Ofertas)
+ * Drop-in addition for shared blood-libs.github.io style.css (hub + 348 gh-pages subsites).
+ * No backdrop-blur, solid surfaces, WCAG AA+ verified in light and dark modes.
+ * Note: #1D71B8 on --surface (#EFECE6) is 4.34:1 (fails AA for small text), so light footer links
+ * use #175C96 (5.92:1) and sponsor cards sit on --card (#FFFFFF) with #1D71B8 (5.11:1).
+ */
+
+:root {
+  --sponsor-brand: #1D71B8;
+  --sponsor-brand-hover: #2276C0;
+  --sponsor-brand-fg: #FFFFFF;
+  --sponsor-link: #1D71B8;
+  --sponsor-surface-link: #175C96;
+}
+
+:root[data-theme="dark"] {
+  --sponsor-brand: #1D71B8;
+  --sponsor-brand-hover: #2276C0;
+  --sponsor-brand-fg: #FFFFFF;
+  --sponsor-link: #6CB4EE;
+  --sponsor-surface-link: #6CB4EE;
+}
+
+.sponsor-logo-dark { display: none; }
+.sponsor-logo-light { display: block; }
+:root[data-theme="dark"] .sponsor-logo-light { display: none; }
+:root[data-theme="dark"] .sponsor-logo-dark { display: block; }
+
+/* Hub section: #sponsor */
+.sponsor-section {
+  padding: 2rem 0 2.75rem;
+  border-top: 1px solid var(--border);
+}
+
+.sponsor-section h2 {
+  margin: 0 0 0.85rem;
+  font-size: 1.125rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--text);
+}
+
+.sponsor-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1.25rem 1.75rem;
+  padding: 1.25rem 1.5rem;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--sponsor-link);
+  border-radius: var(--radius);
+}
+
+.sponsor-card-brand {
+  display: flex;
+  align-items: center;
+  gap: 1.25rem;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.sponsor-logo-link {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  min-height: 44px;
+  padding: 0.25rem 0;
+}
+
+.sponsor-logo-link img {
+  height: 36px;
+  width: auto;
+  max-width: 171px;
+}
+
+.sponsor-copy {
+  min-width: 0;
+}
+
+.sponsor-eyebrow {
+  display: block;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--sponsor-link);
+  margin-bottom: 0.2rem;
+}
+
+.sponsor-copy p {
+  margin: 0;
+  font-size: 0.9375rem;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.sponsor-copy a {
+  color: var(--sponsor-link);
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+}
+
+.sponsor-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex: 0 0 auto;
+}
+
+.sponsor-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40px;
+  padding: 0.5rem 1rem;
+  background: var(--sponsor-brand);
+  color: var(--sponsor-brand-fg);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  font-size: 0.875rem;
+  font-weight: 700;
+  white-space: nowrap;
+  text-decoration: none;
+  transition: background-color 150ms ease-out;
+}
+
+.sponsor-btn:hover {
+  background: var(--sponsor-brand-hover);
+  color: var(--sponsor-brand-fg);
+  text-decoration: none;
+}
+
+.sponsor-btn:focus-visible,
+.sponsor-copy a:focus-visible,
+.sponsor-logo-link:focus-visible,
+.sponsor-strip a:focus-visible {
+  outline: 2px solid var(--sponsor-link);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+/* Subsite compact strip (benchmarks + 347 library pages) */
+.sponsor-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1.25rem;
+  width: 100%;
+  margin-top: 1.125rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+  font-size: 0.8125rem;
+  color: var(--muted);
+}
+
+.sponsor-strip-main {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  min-width: 0;
+}
+
+.sponsor-strip-logo {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+}
+
+.sponsor-strip-logo img {
+  height: 22px;
+  width: auto;
+  max-width: 108px;
+}
+
+.sponsor-strip a {
+  color: var(--sponsor-surface-link);
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+}
+
+@media (max-width: 720px) {
+  .sponsor-card {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 1rem 1.125rem;
+    gap: 1rem;
+  }
+  .sponsor-card-brand {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.65rem;
+  }
+  .sponsor-logo-link img {
+    height: 30px;
+  }
+  .sponsor-card-actions {
+    width: 100%;
+  }
+  .sponsor-btn {
+    width: 100%;
+    min-height: 44px;
+  }
+  .sponsor-strip {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.5rem;
+  }
+  .sponsor-strip-logo {
+    min-height: 40px;
+  }
+}
+/* blood-libs:sponsor:end */
