@@ -1,8 +1,18 @@
 # `ssri_integrity` — Pure Blood Zero-Alloc W3C Subresource Integrity Library
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/ssri-integrity@v0.1.0 --name ssri_integrity` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/ssri-integrity/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/ssri-integrity/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-apache2.svg" alt="Apache-2.0"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/ssri-integrity@v0.1.0 --name ssri_integrity`
+> **Docs & Benchmarks:** [blood-libs.github.io/ssri-integrity/](https://blood-libs.github.io/ssri-integrity/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Security & Crypto
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.887 ms | 1.135 ms | **Blood 1.28× faster** |
+| WASM32 `Oz` gz | 24.6 KiB | 38.4 KiB | -36% |
+| Native ELF / RSS | 274.1 KiB / 1872 KiB | 389.2 KiB / 2488 KiB | -30% ELF |
+| LLVM Tests | 66/66 passed (1.29s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, zero-allocation **W3C Subresource Integrity (SRI)** library in pure **Blood
 `v0.0.26`** with full semantic parity against [`zkat/ssri-rs`](https://github.com/zkat/ssri-rs)
